@@ -2,14 +2,17 @@
 
 const CATEGORIES = {
   see: {
-    label: 'Explore', color: '#0284c7', radius: 12000,
+    label: 'Explore', color: '#0284c7', radius: 20000,
     groups: [
       { limit: 150, f: [
         '["tourism"~"^(attraction|museum|viewpoint|gallery|theme_park|zoo|aquarium)$"]["name"]',
         '["historic"~"^(monument|castle|fort|palace|memorial|archaeological_site|ruins)$"]["name"]'] },
       { limit: 100, f: [
         '["leisure"~"^(park|garden|nature_reserve)$"]["name"]["wikidata"]',
-        '["amenity"="place_of_worship"]["name"]["wikidata"]'] },
+        '["amenity"="place_of_worship"]["name"]["wikidata"]',
+        '["amenity"="place_of_worship"]["name"]["tourism"]',
+        '["natural"~"^(waterfall|peak|cave_entrance|beach)$"]["name"]["wikidata"]',
+        '["waterway"="dam"]["name"]'] },
     ],
   },
   stay: {
@@ -45,7 +48,7 @@ const CATEGORIES = {
 
 /* Search phrases for the Nominatim backup source, used when Overpass is unreachable. */
 const FALLBACK_TERMS = {
-  see: ['tourist attraction', 'museum', 'fort', 'temple', 'park'],
+  see: ['tourist attraction', 'beach', 'fort', 'mandir', 'temple', 'lighthouse', 'viewpoint', 'ghat', 'museum', 'dargah', 'lake', 'garden'],
   stay: ['hotel', 'guest house', 'hostel', 'resort'],
   food: ['restaurant', 'cafe', 'fast food', 'sweet shop'],
   shop: ['shopping mall', 'market', 'handicraft', 'souvenir'],
@@ -59,12 +62,15 @@ const DAY_COLORS = ['#e11d48', '#2563eb', '#16a34a', '#d97706', '#7c3aed', '#089
 const REGIONS = {
   IN: {
     name: 'India', cur: '₹', locale: 'en-IN',
+    roadFactor: 1.5,   // real drives take about 1.5x what free-flow routing says (traffic, towns, ghats, trucks)
     // Pre-tax base fares per person; lo/hi multiply the base to give a typical low/high booking.
     flight: { base: 1500, perKm: 2.6, lo: 0.75, hi: 1.9, speed: 780, overhead: 180, minKm: 350 },
-    train: { base: 60, lo: 0.55, hi: 2.6, speed: 60, minKm: 40, maxKm: 2500 },      // lo = Sleeper, hi = AC / Shatabdi-type
+    // fare = base + rate x road km. lo ~ Sleeper (SL); hi ~ AC 2-tier (2A) / Chair car on premium trains
+    // (Rajdhani 2A Delhi-Mumbai is ~Rs 4,300 all-in; mail/express 2A is lower, 1A is well above this)
+    train: { base: 60, lo: 0.55, hi: 2.6, speed: 60, minKm: 40, maxKm: 2500 },
     bus: { base: 40, lo: 1.4, hi: 2.9, speed: 45, minKm: 30, maxKm: 900 },
     cab: { perKm: 13, min: 1500, speed: 50, seats: 4 },
-    selfDrive: { perDay: 2200, fuelPerKm: 7, maxKm: 1500 },
+    selfDrive: { perDay: 2200, maxKm: 1500 },
     stay: { hostel: 900, guest_house: 2200, apartment: 3000, chalet: 4500, motel: 2600, hotel: 4000, resort: 8500 },
     food: 850, local: 650, act: 550,
     ride: { cab: [55, 15], auto: [28, 13], bike: [20, 8] },
@@ -93,7 +99,7 @@ const REGIONS = {
         sl: [{ label: 'Reservation fee', flat: 20 }, { label: 'Superfast surcharge', flat: 30 }, { label: 'IRCTC convenience fee', flat: 15 }],
         ac: [{ label: 'Reservation fee', flat: 40 }, { label: 'Superfast surcharge', flat: 45 }, { label: 'GST 5% (AC classes)', pct: 0.05 }, { label: 'IRCTC convenience fee', flat: 35 }],
       },
-      bus: [{ label: 'GST 5% (AC coaches)', pct: 0.05 }, { label: 'Online booking fee', flat: 50 }],
+      bus: [{ label: 'GST 5% (AC coaches)', pct: 0.05, if: 'ac' }, { label: 'Online booking fee', flat: 50 }],   // non-AC stage carriages are GST-exempt
       cab: [
         { label: 'GST 5%', pct: 0.05 },
         { label: 'Highway tolls (approx.)', perKm: 1.8 },
@@ -102,22 +108,25 @@ const REGIONS = {
       rental: [{ label: 'GST 18%', pct: 0.18 }, { label: 'Fuel, round trip (approx.)', perKm: 14 }, { label: 'Tolls, round trip (approx.)', perKm: 3.6 }],
       rentday: [{ label: 'GST 18%', pct: 0.18 }],
       stay: {
-        slabs: [[1000, 0, 'GST (nil up to ₹1,000)'], [7500, 0.05, 'GST 5% (room up to ₹7,500)'], [Infinity, 0.18, 'GST 18% (room above ₹7,500)']],
+        // the "nil up to Rs 1,000" band ended in July 2022
+        slabs: [[7500, 0.05, 'GST 5% (room up to ₹7,500)'], [Infinity, 0.18, 'GST 18% (room above ₹7,500)']],
         fee: 0.02, feeLabel: 'Platform & booking fee',
       },
       food: [{ label: 'Service charge (common, optional)', pct: 0.05 }, { label: 'GST 5%', pct: 0.05 }],
       ride: [{ label: 'GST 5%', pct: 0.05 }],
       act: [{ label: 'Entry fees & GST (avg.)', pct: 0.09 }],
     },
+    emergency: [['112', 'All emergencies'], ['108', 'Ambulance (most states)'], ['1363', 'Tourist helpline'], ['139', 'Railway enquiry'], ['1091', 'Women helpline']],
     tips: ['Pre-paid auto & taxi counters at stations and airports avoid haggling.', 'Book trains 60–120 days ahead; Tatkal opens 1 day before.', 'Carry cash for small eateries and local markets — UPI works almost everywhere.'],
   },
   DEFAULT: {
     name: 'International', cur: '$', locale: 'en-US',
+    roadFactor: 1.15,
     flight: { base: 40, perKm: 0.085, lo: 0.8, hi: 2.2, speed: 800, overhead: 180, minKm: 400 },
     train: { base: 5, lo: 0.07, hi: 0.25, speed: 100, minKm: 40, maxKm: 1500 },
     bus: { base: 3, lo: 0.04, hi: 0.09, speed: 70, minKm: 40, maxKm: 1200 },
     cab: { perKm: 1.1, min: 60, speed: 70, seats: 4 },
-    selfDrive: { perDay: 55, fuelPerKm: 0.12, maxKm: 2000 },
+    selfDrive: { perDay: 55, maxKm: 2000 },
     stay: { hostel: 25, guest_house: 60, apartment: 90, chalet: 110, motel: 65, hotel: 110, resort: 220 },
     food: 40, local: 13, act: 22,
     ride: { cab: [3, 1.3], auto: [2, 1.1], bike: [1.5, 0.9] },

@@ -1,0 +1,4 @@
+# the local India data pack and everything used to build it (rebuild with tools/build_all.py)
+data/
+__pycache__/
+*.pyc

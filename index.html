@@ -5,58 +5,98 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TPVM – Trip Planning Without Mess</title>
 <meta name="description" content="Plan the whole trip on one map: how to get there, where to stay, eat and shop, with distances, times and all-in price estimates.">
+<meta name="theme-color" content="#0f766e">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='32' y2='32' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%230f766e'/%3E%3Cstop offset='1' stop-color='%234338ca'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='10' fill='url(%23g)'/%3E%3Ccircle cx='9' cy='22.5' r='3' fill='%23fff'/%3E%3Cpath d='M23 6.5a3.6 3.6 0 0 1 3.6 3.6c0 2.9-3.6 6.4-3.6 6.4s-3.6-3.5-3.6-6.4A3.6 3.6 0 0 1 23 6.5z' fill='%23fbbf24'/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Inter:wght@400;500;600;700;800&display=swap">
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
-<link rel="stylesheet" href="css/styles.css?v=39">
+<link rel="stylesheet" href="css/styles.css?v=86">
+<link rel="stylesheet" href="css/brief.css?v=86">
+<link rel="stylesheet" href="css/ui2.css?v=86">
+<link rel="stylesheet" href="css/atlas.css?v=86">
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">
-    <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="url(#g)"/><path d="M9 22c0-4 3-3 5-6s0-6 3-6 4 2 6 2" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="1 4.5"/><circle cx="9" cy="22.5" r="2.6" fill="#fff"/><path d="M23 6.5a3.6 3.6 0 0 1 3.6 3.6c0 2.9-3.6 6.4-3.6 6.4s-3.6-3.5-3.6-6.4A3.6 3.6 0 0 1 23 6.5z" fill="#fbbf24"/><defs><linearGradient id="g" x1="0" y1="0" x2="32" y2="32"><stop stop-color="#14b8a6"/><stop offset="1" stop-color="#4f46e5"/></linearGradient></defs></svg></span>
-    <div><b>TPVM</b><small>Trip Planning Without Mess</small></div>
+  <a class="brand" href="./" aria-label="TPVM home">
+    <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="10" fill="url(#g)"/><path d="M9 22c0-4 3-3 5-6s0-6 3-6 4 2 6 2" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="1 4.5"/><circle cx="9" cy="22.5" r="2.6" fill="#fff"/><path d="M23 6.5a3.6 3.6 0 0 1 3.6 3.6c0 2.9-3.6 6.4-3.6 6.4s-3.6-3.5-3.6-6.4A3.6 3.6 0 0 1 23 6.5z" fill="#fbbf24"/><defs><linearGradient id="g" x1="0" y1="0" x2="32" y2="32"><stop stop-color="#0f766e"/><stop offset="1" stop-color="#4338ca"/></linearGradient></defs></svg></span>
+    <span class="brand-t"><b>TPVM</b><small>Trip Planning Without Mess</small></span>
+  </a>
+  <span class="offline-chip" id="offlineChip" role="status" hidden>Offline — showing saved data</span>
+  <button class="trip-pill" id="tripPill" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="tripPop"></button>
+  <div class="tb-actions">
+    <button class="tb-btn" id="btnShare" type="button" title="Share or export this trip" aria-haspopup="menu" aria-expanded="false" aria-controls="shareMenu" hidden><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></svg><span class="tb-l">Share</span></button>
+    <button class="tb-btn" id="btnNew" type="button" title="Start a different trip (this one stays in Your trips)" hidden><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="tb-l">New trip</span></button>
+    <div class="share-menu" id="shareMenu" role="menu" aria-label="Share and export" hidden>
+      <button type="button" role="menuitem" data-share="share" hidden>Share…</button>
+      <button type="button" role="menuitem" data-share="link">Copy link</button>
+      <button type="button" role="menuitem" data-share="text">Copy as text</button>
+      <button type="button" role="menuitem" data-share="print">Print / save as PDF</button>
+      <button type="button" role="menuitem" data-share="ics">Calendar (.ics)</button>
+      <button type="button" role="menuitem" data-share="gpx">GPX (GPS apps)</button>
+      <button type="button" role="menuitem" data-share="kml">KML (Google Earth, My Maps)</button>
+    </div>
   </div>
-  <form id="tripForm" class="tripform" autocomplete="off">
-    <div class="field ac"><label for="fromInput">From</label>
-      <input id="fromInput" placeholder="Origin city" required><ul class="sugg" id="fromSugg"></ul></div>
-    <div class="field ac"><label for="toInput">To</label>
-      <input id="toInput" placeholder="Destination" required><ul class="sugg" id="toSugg"></ul></div>
-    <div class="field"><label for="startDate">Check-in</label><input type="date" id="startDate"></div>
-    <div class="field"><label for="endDate">Check-out</label><input type="date" id="endDate"></div>
-    <div class="field sm"><label for="travelers">Travellers</label><input type="number" id="travelers" min="1" max="20" value="2"></div>
-    <div class="field sm"><label for="tier">Style</label>
-      <select id="tier"><option value="0.6">Budget</option><option value="1" selected>Comfort</option><option value="2">Premium</option></select></div>
-    <button class="btn primary" id="planBtn" type="submit">Plan trip</button>
-  </form>
+  <div class="trip-pop" id="tripPop" hidden role="dialog" aria-modal="true" aria-label="Trip details">
+    <form id="tripForm" class="tripform" autocomplete="off">
+      <div class="field ac"><label for="fromInput">From</label>
+        <input id="fromInput" placeholder="Origin city" required><ul class="sugg" id="fromSugg"></ul></div>
+      <div class="field ac"><label for="toInput">To</label>
+        <input id="toInput" placeholder="Destination" required><ul class="sugg" id="toSugg"></ul></div>
+      <div class="field"><label for="startDate">Check-in</label><input type="date" id="startDate"></div>
+      <div class="field"><label for="endDate">Check-out</label><input type="date" id="endDate"></div>
+      <div class="field sm"><label for="travelers">Travellers</label><input type="number" id="travelers" min="1" max="20" value="2"></div>
+      <div class="field sm"><label for="tier">Style</label>
+        <select id="tier"><option value="0.6">Budget</option><option value="1" selected>Comfort</option><option value="2">Premium</option></select></div>
+      <button class="btn primary" id="planBtn" type="submit">Plan this trip</button>
+      <p class="form-err" id="formErr" role="alert" hidden></p>
+    </form>
+    <div class="trip-list" id="tripList"></div>
+  </div>
 </header>
 
 <main class="layout">
-  <aside class="panel">
+  <aside class="panel" data-mode="plan">
+    <nav class="tabs" id="tabs" role="tablist" aria-label="Sections"></nav>
     <div class="gsearch">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-      <input id="gsearch" type="search" placeholder="Live search: places, food, hotels, sights, tips…" autocomplete="off" aria-label="Live search">
+      <input id="gsearch" type="search" placeholder="Search places, food, hotels, tips near your destination…" autocomplete="off" aria-label="Search places near your destination">
       <button id="gclear" type="button" aria-label="Clear search" hidden>×</button>
     </div>
-    <nav class="tabs" id="tabs" role="tablist"></nav>
-    <div id="content" class="content"></div>
+    <div class="pbody">
+      <nav class="rail" id="rail" aria-label="Your trip, step by step"></nav>
+      <div class="pmain">
+        <div id="content" class="content" role="tabpanel"></div>
+      </div>
+    </div>
+    <div class="dock" id="dock"></div>
   </aside>
   <section class="mapwrap">
     <div id="map"></div>
-    <div class="hud" id="hud"></div>
+    <div class="story" id="story" hidden></div>
     <div class="mapctl">
       <button id="btn3d" type="button" title="Tilt the map to see 3D buildings">3D</button>
       <button id="btnStyle" type="button" title="Change the map style"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 12 10 5 10-5M2 17l10 5 10-5"/></svg><span id="styleName">Detailed</span></button>
     </div>
     <div class="layerbar" id="layerbar"></div>
-    <div class="toast" id="toast" role="status"></div>
   </section>
 </main>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="sr-only" id="announce" aria-live="polite"></div>
+<div class="print-view" id="printView"></div>
 
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-<script src="js/config.js?v=39"></script>
-<script src="js/api.js?v=39"></script>
-<script src="js/app.js?v=39"></script>
-<script src="js/assistant.js?v=39"></script>
+<script src="js/config.js?v=86"></script>
+<script src="js/dishes.js?v=86"></script>
+<script src="js/pack.js?v=86"></script>
+<script src="js/api.js?v=86"></script>
+<script src="js/share.js?v=86"></script>
+<script src="js/planner.js?v=86"></script>
+<script src="js/holidays.js?v=86"></script>
+<script src="js/app.js?v=86"></script>
+<script src="js/brief.js?v=86"></script>
+<script src="js/assistant.js?v=86"></script>
 </body>
 </html>

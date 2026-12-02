@@ -1,0 +1,58 @@
+/* ---------- the trip pages: travel options, stay, days, food, cost ---------- */
+/* long messages must keep their full height: in a scrolling flex column they were being squashed, so their content
+   spilled over the next card (the "overlapping cards" bug) */
+.chat-log > .msg { flex: 0 0 auto; }
+.bf-tune { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.seg-mini { display: inline-flex; background: #fff; border: 1px solid var(--line2); border-radius: 999px; padding: 2px; }
+.seg-mini button { border: 0; background: transparent; padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 700; color: var(--muted); text-transform: capitalize; }
+.seg-mini button.on { background: var(--ink); color: #fff; }
+.mini { border: 1px solid var(--line2); background: #fff; border-radius: 999px; padding: 5px 11px; font-size: 12px; font-weight: 700; color: var(--ink2); }
+.mini:hover, .seg-mini button:not(.on):hover { color: var(--brand-d); border-color: var(--brand); }
+.bf-note { color: var(--muted); font-size: 12px; line-height: 1.5; margin-top: 10px !important; }
+
+/* option cards: travel modes and stays */
+.opts { display: grid; gap: 10px; }
+.opt { position: relative; border: 1.5px solid var(--line); border-radius: 14px; padding: 12px; background: #fff; display: grid; gap: 8px; cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+.opt.stay { cursor: default; }
+.opt:hover { border-color: var(--line2); box-shadow: var(--sh2); }
+.opt.sel { border-color: var(--brand); background: #f6fdfb; box-shadow: 0 0 0 3px rgba(13, 148, 136, .12); }
+.opt-top { display: grid; grid-template-columns: 36px 1fr auto; gap: 10px; align-items: center; }
+.opt-ic { width: 36px; height: 36px; border-radius: 11px; background: var(--c, var(--brand)); color: #fff; display: grid; place-items: center; }
+.opt-name { display: grid; gap: 3px; min-width: 0; }
+.opt-name b { font-size: 14.5px; line-height: 1.25; }
+.pills { display: flex; gap: 4px; flex-wrap: wrap; }
+.pill { font-style: normal; font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: #eef2f6; color: var(--ink2); text-transform: capitalize; }
+.pill.rec { background: #dcfce7; color: #14532d; }
+.opt-time { text-align: right; line-height: 1.2; }
+.opt-time b { display: block; font-size: 14px; white-space: nowrap; }
+.opt-time small { color: var(--muted); font-size: 11px; }
+.opt-price { font-size: 13px; color: var(--ink2); font-weight: 600; }
+ul.pc { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+ul.pc li { position: relative; padding-left: 22px; font-size: 12.5px; line-height: 1.45; color: var(--ink2); }
+ul.pc li::before { position: absolute; left: 0; top: 1px; width: 15px; height: 15px; border-radius: 50%; font-size: 11px; font-weight: 800; line-height: 15px; text-align: center; }
+ul.pc li.pro::before { content: "+"; background: #dcfce7; color: #166534; }
+ul.pc li.con::before { content: "-"; background: #fee2e2; color: #991b1b; }
+.opt-links { font-size: 12px; color: var(--muted); line-height: 1.6; }
+.opt-links a { color: var(--brand-d); font-weight: 600; }
+.opt-links.wide { margin-top: 12px; }
+.opt-sel { justify-self: start; border: 1px solid var(--line2); background: #fff; color: var(--ink2); border-radius: 999px; padding: 5px 13px; font-size: 12px; font-weight: 700; pointer-events: none; }
+.opt.stay .opt-sel { pointer-events: auto; cursor: pointer; }
+.opt.stay .opt-sel:hover { border-color: var(--brand); color: var(--brand-d); }
+.opt.sel .opt-sel { background: var(--brand); border-color: var(--brand); color: #fff; }
+
+/* days: a coloured edge per day, a clear row per stop */
+
+/* food */
+.dish, .eat { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.dish li { display: grid; gap: 1px; padding: 8px 10px; background: #fff8ed; border: 1px solid #fde8c4; border-radius: 10px; }
+.dish li b { font-size: 13.5px; }
+.dish li small { color: var(--ink2); font-size: 12px; line-height: 1.4; }
+.eat li { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px; }
+.eat li b { font-size: 13.5px; }
+.eat li small { display: block; color: var(--muted); font-size: 12px; }
+.eat li span { font-size: 12px; font-weight: 700; color: var(--ink2); }
+.eat li a { color: var(--brand-d); }
+.bf-more { margin-top: 8px; }
+.bf-more summary { cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--brand-d); margin-bottom: 8px; }
+.cb-rows span small { display: block; color: var(--muted); font-size: 11.5px; }
+@media (max-width: 420px) { .opt-top { grid-template-columns: 36px 1fr; } .opt-time { grid-column: 2; text-align: left; display: flex; gap: 6px; align-items: baseline; } }

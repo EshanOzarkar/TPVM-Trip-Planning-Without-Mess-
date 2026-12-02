@@ -21,16 +21,26 @@ const fmtMin = m => {
   return r ? `${h} h ${r} min` : `${h} h`;
 };
 const iso = d => new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
+const addDaysIso = (d0, n) => { const d = new Date(d0 + 'T00:00:00'); d.setDate(d.getDate() + n); return iso(d); };
 const safeUrl = u => {
   if (!u) return '';
   try { const x = new URL(/^https?:\/\//i.test(u) ? u : 'https://' + u); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; }
 };
+/** Only an absolute http(s) link may reach an href or src: place data and shared links are untrusted. */
+const httpUrl = u => { if (typeof u !== 'string' || !/^https?:\/\//i.test(u)) return ''; try { const x = new URL(u); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; } };
 const q = encodeURIComponent;
-let toastTimer;
-function toast(msg) {
-  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2800);
+const tierName = t => ['budget', 'comfort', 'premium'][[.6, 1, 2].indexOf(t)] || 'comfort';
+let toastTimer, toastAct = null;
+/** A short message at the foot of the screen. `action` adds one button (Undo) and keeps the message up for 8 seconds. */
+function toast(msg, { action, onAction, ms } = {}) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>${action ? `<button type="button" class="toast-act">${esc(action)}</button>` : ''}`;
+  toastAct = action ? onAction : null;
+  t.classList.toggle('act', !!action); t.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.classList.remove('show', 'act'); toastAct = null; }, ms || (action ? 8000 : 2800));
 }
+/** Tell screen readers about a page change (the map banner itself is not a live region: it changes with every data arrival). */
+const announce = text => { const a = $('#announce'); if (!a) return; a.textContent = ''; setTimeout(() => { a.textContent = text; }, 40); };
 
 /* ============================== icons (inline SVG, 24px grid) ============================== */
 const IC = {
@@ -123,6 +133,14 @@ const SUB_ICON = {
   airport: ['plane', '#475569'], railway_station: ['train', '#475569'], metro_station: ['train', '#2563eb'], bus_station: ['bus', '#475569'], bus_stop: ['bus', '#475569'],
   parking: ['parking', '#64748b'], police: ['shield', '#1d4ed8'], post_office: ['mail', '#b91c1c'], toilets: ['toilet', '#0d9488'], car_repair: ['wrench', '#78716c'],
 };
+/** What a sight is, in words ("Fort", "Temple"): js/planner.js reads the name first (Amber Fort is mapped as a viewpoint);
+    other places, or without the planner, the map tag. */
+const kindLabel = p => {
+  if (p && (!p.cat || p.cat === 'see') && typeof PLANNER !== 'undefined' && PLANNER.kindOf) {
+    try { const k = PLANNER.kindOf(p); if (k?.label) return k.label; } catch { /* the tag below */ }
+  }
+  return pretty(p?.sub);
+};
 const placeIcon = p => {
   const hit = SUB_ICON[String(p.sub || '').toLowerCase().replace(/\s+/g, '_')];
   return hit ? { ic: hit[0], color: hit[1] } : { ic: CAT_ICON[p.cat] || 'pin', color: CATEGORIES[p.cat]?.color || '#0d9488' };
@@ -130,13 +148,11 @@ const placeIcon = p => {
 
 /* ============================== state ============================== */
 const GROUPS = [
-  { id: 'overview', ico: 'compass', label: 'Trip', views: ['overview'] },
-  { id: 'travel', ico: 'plane', label: 'Travel', views: ['reach', 'along'] },
-  { id: 'stay', ico: 'bed', label: 'Stay', views: ['stay'] },
-  { id: 'explore', ico: 'pin', label: 'Explore', views: ['see', 'eat', 'shop', 'move'] },
-  { id: 'plan', ico: 'calendar', label: 'Itinerary', views: ['plan'] },
+  { id: 'plan', ico: 'book', label: 'Your trip', views: ['plan'] },
+  { id: 'explore', ico: 'pin', label: 'Explore', views: ['see', 'eat', 'stay', 'shop', 'move'] },
+  { id: 'road', ico: 'route', label: 'On the road', views: ['along', 'reach'] },
 ];
-const VIEW_LABEL = { reach: ['plane', 'Options'], along: ['route', 'On the way'], see: ['pin', 'Sights'], eat: ['utensils', 'Food'], shop: ['bag', 'Shopping'], move: ['car', 'Local rides'] };
+const VIEW_LABEL = { see: ['pin', 'Sights'], eat: ['utensils', 'Eat'], stay: ['bed', 'Stay'], shop: ['bag', 'Shop'], move: ['car', 'Rides'], along: ['route', 'On the way'], reach: ['plane', 'Stations'] };
 const groupOf = tab => GROUPS.find(g => g.views.includes(tab));
 const lastLeaf = {};
 const resolveTab = id => {
@@ -157,6 +173,10 @@ const S = {
   places: {}, loading: {}, errors: {}, notes: {}, radius: {}, filters: {}, limit: {},
   layers: new Set(), plan: { days: 3, items: [], active: 1 }, routes: {},
   reach: null, guide: null, weather: null, token: 0, mode: null, search: freshSearch(), along: freshAlong(),
+  bookCtx: null,    // what the Trip Book needs from the planner: { days, nights, missing, sparse, interests, pace }
+  stayPick: null,   // the stay the traveller chose in the trip brief: { base: nightly price before tax, name }
+  story: { step: 'all', playing: false },   // which part of the trip the map is telling: 'all', 'getting', or 'day:N'
+  tripId: null,     // this trip's slot in the saved trips (tpvm.trips)
 };
 const filt = cat => S.filters[cat] || (S.filters[cat] = { chip: '', q: '', sort: cat === 'see' ? 'notable' : 'dist' });
 
@@ -178,6 +198,23 @@ function dayLabel(d) {
   s.setDate(s.getDate() + d - 1);
   return s.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 }
+/** The plan has exactly one day per trip day (nights + 1). byDates: the traveller changed the dates, so the plan follows
+    them and the stops of days past the new end move onto the last day (never dropped). Otherwise a plan that grew (the
+    planner added a day) moves the check-out date with it. */
+function syncDays(byDates) {
+  if (!S.trip) return;
+  const P = S.plan, want = nights() + 1;
+  if (P.days > want && byDates) {
+    let moved = 0;
+    P.items.forEach(i => { if (i.day > want) { i.day = want; moved++; } });
+    for (let d = want + 1; d <= P.days; d++) delete S.routes[d];
+    P.days = want;
+    if (moved) toast(`${moved} stop${moved > 1 ? 's' : ''} moved to Day ${want}, the new last day`);
+  } else if (P.days > want && S.trip.start) {
+    S.trip.end = addDaysIso(S.trip.start, P.days - 1); $('#endDate').value = S.trip.end;
+  } else if (P.days < want) P.days = want;
+  P.active = Math.min(Math.max(1, P.active || 1), P.days);
+}
 
 /* ============================== map (MapLibre GL + OpenFreeMap vector tiles) ============================== */
 let map;
@@ -186,7 +223,10 @@ const MAP_STYLES = [
   { id: 'positron', label: 'Light', url: 'https://tiles.openfreemap.org/styles/positron' },
   { id: 'bright', label: 'Bright', url: 'https://tiles.openfreemap.org/styles/bright' },
 ];
-let styleIdx = 0;
+const FAR_ZOOM = 9.5;
+/** Collapse the stops into one marker when zoomed far out, except while a single day is being shown. */
+const syncFar = () => $('#map').classList.toggle('far', !!map && map.getZoom() < FAR_ZOOM && storyFocus() <= 0);
+let styleIdx = 1;   // the lighter map by default: numbered pins and routes stand out best on it
 try { const i = MAP_STYLES.findIndex(s => s.id === localStorage.getItem('tpvm.style')); if (i >= 0) styleIdx = i; } catch { /* ignore */ }
 const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -200,14 +240,14 @@ const lineData = { journey: emptyFC(), plan: emptyFC() };
 const pinHtml = (inner, color = '#0d9488', size = 30, cls = '') => `<div class="pin ${cls}" style="--c:${color};width:${size}px;height:${size}px">${inner}</div>`;
 const lineFeature = (coords, props) => ({ type: 'Feature', properties: props, geometry: { type: 'LineString', coordinates: coords.map(c => [c[1], c[0]]) } });
 
-function addMarker(group, { lat, lon, html, z = 1, popup, onClick, key, interactive = true }) {
+function addMarker(group, { lat, lon, html, z = 1, popup, onClick, key, interactive = true, offset }) {
   const el = document.createElement('div');
   el.className = 'mk'; el.innerHTML = html; el.style.zIndex = z;
   if (!interactive) el.style.pointerEvents = 'none';
-  const m = new maplibregl.Marker({ element: el, anchor: 'center' }).setLngLat([lon, lat]).addTo(map);
+  const m = new maplibregl.Marker({ element: el, anchor: 'center', offset }).setLngLat([lon, lat]).addTo(map);
   if (interactive && (popup || onClick)) el.addEventListener('click', ev => { ev.stopPropagation(); if (popup) showPopup(lon, lat, popup()); onClick?.(); });
   (groups[group] ||= []).push(m);
-  if (key) markers[key] = { lat, lon, popup };
+  if (key) markers[key] = { lat, lon, popup, el };
   return m;
 }
 function clearGroup(g) { (groups[g] || []).forEach(m => m.remove()); groups[g] = []; groupSig[g] = ''; }
@@ -231,6 +271,15 @@ function initMap() {
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
   map.on('style.load', setupLayers);
   map.on('error', e => console.warn('map:', e.error?.message || e));
+  // zoomed far out, a day's stops would pile up on one spot: show a single "N stops" marker instead
+  map.on('zoom', syncFar);
+  let moveTimer;
+  map.on('moveend', () => { clearTimeout(moveTimer); moveTimer = setTimeout(placeLabels, 90); });   // name tags are re-fitted once the view settles
+  new ResizeObserver(() => map.resize()).observe($('#map'));   // the panel changes width between the start page and a trip
+  // the journey animation only runs while it can be seen: not in a background tab, not with the map scrolled away
+  document.addEventListener('visibilitychange', resumeTravel);
+  if ('IntersectionObserver' in window) new IntersectionObserver(es => { mapSeen = es[es.length - 1].isIntersecting; resumeTravel(); }).observe($('#map'));
+  matchMedia('(prefers-reduced-motion: reduce)').addEventListener?.('change', e => { if (e.matches) stopTravel(); else { jSig = ''; refreshMarkers(); } });
   $('#styleName').textContent = MAP_STYLES[styleIdx].label;
   $('#btnStyle').addEventListener('click', () => {
     styleIdx = (styleIdx + 1) % MAP_STYLES.length;
@@ -258,8 +307,20 @@ function setupLayers() {
   map.addLayer({ id: 'journey-road', type: 'line', source: 'journey', filter: road, layout: round, paint: { 'line-color': ['get', 'color'], 'line-width': ['get', 'w'], 'line-opacity': ['get', 'o'] } }, first);
   map.addLayer({ id: 'journey-air', type: 'line', source: 'journey', filter: ['!=', ['get', 'kind'], 'road'], layout: round, paint: { 'line-color': ['get', 'color'], 'line-width': ['get', 'w'], 'line-opacity': ['get', 'o'], 'line-dasharray': [0.1, 2.4] } }, first);
   map.addSource('plan', { type: 'geojson', data: lineData.plan });
-  map.addLayer({ id: 'plan-casing', type: 'line', source: 'plan', layout: round, paint: { 'line-color': '#ffffff', 'line-width': 9, 'line-opacity': .92 } }, first);
-  map.addLayer({ id: 'plan-main', type: 'line', source: 'plan', layout: round, paint: { 'line-color': ['get', 'color'], 'line-width': 5, 'line-opacity': .95 } }, first);
+  const dim = ['==', ['get', 'dim'], 1];   // days that are not the one being shown fade back
+  map.addLayer({ id: 'plan-casing', type: 'line', source: 'plan', layout: round, paint: { 'line-color': '#ffffff', 'line-width': ['case', dim, 5, 10], 'line-opacity': ['case', dim, .4, .95] } }, first);
+  map.addLayer({ id: 'plan-main', type: 'line', source: 'plan', layout: round, paint: { 'line-color': ['get', 'color'], 'line-width': ['case', dim, 3, 6.5], 'line-opacity': ['case', dim, .45, 1] } }, first);
+  // small white arrowheads along each day's line, so the direction of travel reads at a glance
+  if (!map.hasImage('tpvm-arrow')) map.addImage('tpvm-arrow', arrowImage(), { pixelRatio: 2 });
+  map.addLayer({ id: 'plan-arrows', type: 'symbol', source: 'plan', filter: ['!=', ['get', 'dim'], 1],
+    layout: { 'symbol-placement': 'line', 'symbol-spacing': 58, 'icon-image': 'tpvm-arrow', 'icon-size': .9, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'icon-rotation-alignment': 'map' } });
+}
+function arrowImage() {
+  const s = 36, c = document.createElement('canvas'); c.width = c.height = s;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.strokeStyle = 'rgba(15,23,42,.45)'; x.lineWidth = 2; x.lineJoin = 'round';
+  x.beginPath(); x.moveTo(10, 7); x.lineTo(28, 18); x.lineTo(10, 29); x.lineTo(15, 18); x.closePath(); x.fill(); x.stroke();
+  return x.getImageData(0, 0, s, s);
 }
 function setLineData(id, features) {
   lineData[id] = { type: 'FeatureCollection', features };
@@ -281,7 +342,8 @@ function refreshMarkers() {
   const active = TAB_CATS[S.tab] || [];
   LAYER_ORDER.forEach(cat => {
     if (!S.layers.has(cat)) { clearGroup(cat); return; }
-    const list = active.includes(cat) ? visible(cat) : (S.places[cat] || []).slice().sort((a, b) => a.dist - b.dist).slice(0, 80);
+    // the map shows the best 80 of the list on screen (the list itself has them all), so pins never bury the map
+    const list = active.includes(cat) ? visible(cat).slice(0, 80) : (S.places[cat] || []).slice().sort((a, b) => a.dist - b.dist).slice(0, 80);
     syncGroup(cat, list.map(p => p.key).join(','), () => list.forEach(p => {
       const pi = placeIcon(p);
       addMarker(cat, { lat: p.lat, lon: p.lon, html: pinHtml(ico(pi.ic), pi.color, 26), key: p.key, popup: () => popupHtml(p), onClick: () => flashCard(p.key) });
@@ -298,6 +360,19 @@ function refreshMarkers() {
   drawSearch();
   drawAlong();
   drawPlan();
+  drawPagePins();
+  renderStory();
+}
+
+/** On the Stay and Eat pages: numbered pins for the places listed on that page, matching the numbers in the panel. */
+function drawPagePins() {
+  const step = storyVisible() ? S.story.step : '';
+  const list = (step === 'stay' || step === 'eat' || step === 'getting') && typeof Brief !== 'undefined' ? Brief.pins(step) : [];
+  syncGroup('page', step + ':' + list.map(p => p.key).join(','), () => list.forEach((p, i) => addMarker('page', {
+    lat: p.lat, lon: p.lon, z: 1000 + (50 - i), key: p.key, popup: () => p.popup || popupHtml(findPlace(p.key) || p.place),
+    html: `<div class="np" style="--c:${p.color}" data-n="${i + 1}"><b>${i + 1}</b><span class="nl"><em>${esc(p.name)}</em></span></div>`,
+  })));
+  placeLabels();
 }
 
 /* ---------- the journey: origin -> destination ---------- */
@@ -322,8 +397,10 @@ const bearing = (a, b) => {
 };
 
 /* A small marker that travels the journey: a plane along the arc, a glowing dot along the road. */
-let travel = null;
+let travel = null, mapSeen = true;
 function stopTravel() { if (travel) { cancelAnimationFrame(travel.raf); travel.marker.remove(); travel = null; } }
+const travelRuns = () => !document.hidden && mapSeen;
+function resumeTravel() { if (travel && !travel.raf && travelRuns()) travel.raf = requestAnimationFrame(travel.tick); }
 function startTravel(pts, kind) {
   stopTravel();
   if (pts.length < 2 || reduceMotion()) return;
@@ -335,36 +412,65 @@ function startTravel(pts, kind) {
   const marker = new maplibregl.Marker({ element: el, anchor: 'center' }).setLngLat([path[0][1], path[0][0]]).addTo(map);
   const dur = kind === 'air' ? 5200 : 9000, rest = 1100;
   let t0 = null;
+  const me = { marker, raf: 0, tick: null };
   const tick = ts => {
+    if (!travelRuns()) { me.raf = 0; return; }   // paused; resumeTravel() picks it up again
     t0 ??= ts;
     const f = ((ts - t0) % (dur + rest)) / dur, t = Math.min(1, f), e = t < .5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
     const idx = e * (path.length - 1), i = Math.floor(idx), j = Math.min(i + 1, path.length - 1), fr = idx - i;
     marker.setLngLat([path[i][1] + (path[j][1] - path[i][1]) * fr, path[i][0] + (path[j][0] - path[i][0]) * fr]);
     if (kind === 'air' && i !== j) el.firstChild.style.transform = `rotate(${bearing(path[i], path[j]) - 45}deg)`;
     el.style.opacity = f > 1 ? 0 : 1;
-    travel.raf = requestAnimationFrame(tick);
+    me.raf = requestAnimationFrame(tick);
   };
-  travel = { marker, raf: requestAnimationFrame(tick) };
+  me.tick = tick; travel = me;
+  if (travelRuns()) me.raf = requestAnimationFrame(tick);
 }
 
-/** Which travel option is highlighted on the map (defaults to the cheapest). */
-const selMode = () => S.mode || calcModes().find(m => m.cheapest)?.id || (S.reach?.road ? 'cab' : 'flight');
+/** The best way to go for this trip: the lowest price plus the value of the travellers' time, with a short reason. */
+function recommendMode(modes) {
+  if (!S.trip || !modes.length) return null;
+  const vot = (S.region.cur === '₹' ? 1 : 0.012) * ({ 0.6: 150, 1: 300, 2: 700 }[S.trip.tier] || 300);
+  let best = null;
+  modes.forEach(m => {
+    m.total = (m.lo + m.hi) / 2 * (m.roundTrip ? 1 : 2);
+    m.score = m.total + m.time / 60 * 2 * S.trip.travelers * vot;
+    if (!best || m.score < best.score) best = m;
+  });
+  best.why = best.cheapest && best.fastest ? 'cheapest and quickest' : best.fastest ? 'the quickest' : best.cheapest ? 'the lowest cost' : `the best balance of price and time for a ${tierName(S.trip.tier)} trip`;
+  return best;
+}
+/** The way of travelling the map, cost and ledger use: the traveller's choice while it is still on offer, else the
+    recommendation. S.mode only ever holds an explicit choice (or null): nothing sets it during a render. */
+function activeMode(modes = calcModes()) {
+  return (S.mode && modes.find(m => m.id === S.mode)) || recommendMode(modes);
+}
+const selMode = () => activeMode()?.id || (S.reach?.road ? 'cab' : 'flight');
 const journeyKind = () => (selMode() === 'flight' || !S.reach?.coords?.length) ? 'air' : 'road';
 const onJourneyTab = () => S.tab === 'overview' || S.tab === 'reach' || S.tab === 'along';
+/** The trip is open on its step-by-step pages: the map follows whichever page is showing. */
+const storyVisible = () => !!(S.trip && S.tab === 'plan');
+/** The pages of a trip, in order. 'all' is the overview, 'getting' is getting there, 'day:N' is a day. */
+const PAGE_STEPS = ['all', 'getting', 'stay', 'eat', 'know', 'cost'];
+const storyFocus = () => {   // 0: everything, -1: only the journey, -2: around the destination (stays, food), N: only day N
+  if (!storyVisible()) return 0;
+  const s = S.story.step;
+  return s === 'getting' ? -1 : s === 'stay' || s === 'eat' ? -2 : s.startsWith('day:') ? +s.slice(4) : 0;
+};
+const onJourneyView = () => onJourneyTab() || (storyVisible() && (storyFocus() === 0 || storyFocus() === -1));
 let jSig = '';
 
 /* The journey line is drawn on every tab so it never disappears: in full detail (labels, airports, stations)
    on the journey tabs, as a thinner line with small end pins everywhere else. */
 function drawJourney() {
-  const hud = $('#hud');
-  if (!S.trip) { clearGroup('journey'); setLineData('journey', []); stopTravel(); jSig = ''; hud.classList.remove('show'); return; }
-  const full = onJourneyTab();
+  // a page about one day, or about stays and food, is local: the long journey line would only add clutter there
+  const local = storyVisible() && (storyFocus() > 0 || storyFocus() === -2);
+  if (!S.trip || local) { clearGroup('journey'); setLineData('journey', []); stopTravel(); jSig = ''; return; }
+  const full = onJourneyView();
   const { from, to } = S.trip, rc = S.reach, kind = journeyKind(), air = hav(from, to);
   const fromN = from.city || from.name, toN = to.city || to.name;
   const timeAir = air / S.region.flight.speed * 60 + S.region.flight.overhead;
   const text = kind === 'road' && rc?.road ? `${fmtKm(rc.road)} · ${fmtMin(rc.roadTime)} by road` : `${fmtKm(air)} · ~${fmtMin(timeAir)} by air`;
-  hud.innerHTML = `<span>${esc(fromN)} → ${esc(toN)}</span><b>${text}</b>`;
-  hud.classList.toggle('show', full);
   const sig = [full ? S.tab : 'thin', from.lat, to.lat, kind, rc?.coords?.length || 0, rc?.airports.from.length, rc?.airports.to.length, rc?.stations.length].join('|');
   if (sig === jSig) return;
   jSig = sig;
@@ -401,20 +507,233 @@ function fitJourney() {
   if (!S.trip || !map) return;
   const { from, to } = S.trip, rc = S.reach;
   const pts = journeyKind() === 'road' && rc?.coords?.length ? rc.coords : [[from.lat, from.lon], [to.lat, to.lon]];
-  fitPts(pts.concat([[from.lat, from.lon], [to.lat, to.lon]]), { pad: { top: 90, bottom: 60, left: 60, right: 60 }, maxZoom: 11 });
+  fitPts(pts.concat([[from.lat, from.lon], [to.lat, to.lon]]), { pad: { top: storyVisible() ? bannerGap() : 90, bottom: 70, left: 60, right: 60 }, maxZoom: 11 });
 }
+/** Space the banner at the top of the map needs, so nothing we fit to ever hides under it. */
+const bannerGap = () => ($('#story').hidden ? 80 : $('#story').offsetHeight + 36);
 
+/** The itinerary on the map: each day in its own colour with arrows and named, numbered stops. While the story bar
+    is showing, the chosen day stays bold and the other days fade back (focus = N), or all of them fade while the
+    journey is shown (focus = -1). */
 function drawPlan() {
-  const feats = [], pins = [];
+  // On the overview every day is drawn. On a day's page only that day is. On pages about getting there, stays or food
+  // no day is. While exploring, the itinerary stays on the map but small and quiet.
+  const exploring = S.tab !== 'plan', focus = exploring ? 0 : storyFocus(), feats = [], pins = [];
   for (let d = 1; d <= S.plan.days; d++) {
-    const color = DAY_COLORS[(d - 1) % DAY_COLORS.length];
+    if (!exploring && focus !== 0 && focus !== d) continue;
+    const color = DAY_COLORS[(d - 1) % DAY_COLORS.length], dim = exploring ? 1 : 0;
     const items = S.plan.items.filter(i => i.day === d), r = S.routes[d];
-    if (r?.coords?.length) feats.push(lineFeature(r.coords, { color }));
-    items.forEach((it, idx) => pins.push({ it, idx, color }));
+    if (r?.coords?.length) feats.push(lineFeature(r.coords, { color, dim }));
+    items.forEach((it, idx) => pins.push({ it, idx, color, d, dim }));
   }
   setLineData('plan', feats);
-  syncGroup('plan', pins.map(x => `${x.it.key}:${x.idx}:${x.color}`).join(','), () => pins.forEach(({ it, idx, color }) =>
-    addMarker('plan', { lat: it.place.lat, lon: it.place.lon, html: pinHtml(idx + 1, color, 30), z: 500, key: it.key, popup: () => popupHtml(findPlace(it.key) || it.place) })));
+  const num = stopNumbers(), sig = pins.map(x => `${x.it.key}:${x.d}:${x.idx}:${x.dim}`).join(',');
+  syncGroup('plan', sig, () => {
+    pins.forEach(({ it, color, d, dim }) => {
+      const p = it.place, n = num[it.key];
+      // a clean numbered pin; its name tag is placed afterwards, only where it fits (see placeLabels)
+      addMarker('plan', {
+        lat: p.lat, lon: p.lon, z: dim ? 450 : 520 + (100 - n), key: it.key, popup: () => popupHtml(findPlace(it.key) || p),
+        html: `<div class="np ${dim ? 'dim' : ''}" style="--c:${color}" data-n="${n}"><b>${n}</b>${dim ? '' : `<span class="nl"><em>${esc(p.name)}</em></span>`}</div>`,
+      });
+    });
+    if (pins.length) {   // shown instead of the pins when the map is zoomed out: one marker with a dot per day
+      const n = pins.length, lat = pins.reduce((s, x) => s + x.it.place.lat, 0) / n, lon = pins.reduce((s, x) => s + x.it.place.lon, 0) / n;
+      const toN = S.trip ? (S.trip.to.city || S.trip.to.name) : '', days = [...new Set(pins.map(x => x.d))];
+      addMarker('plan', { lat, lon, z: 460, offset: [0, 40], html: `<div class="pclu"><span class="pdots">${days.map(d => `<i style="background:${DAY_COLORS[(d - 1) % DAY_COLORS.length]}"></i>`).join('')}</span><span>${n} place${n > 1 ? 's' : ''} in ${esc(toN)}</span></div>`, onClick: () => storyGo(`day:${days[0]}`) });
+    }
+  });
+  drawLegs(!exploring && focus > 0 ? focus : 0);
+  placeLabels();
+}
+
+/** On a day's map, a small badge on every stretch of the route says how far it is and how long it takes:
+    base → 1, 1 → 2 … and back. A leg's place on the road is found from its length along the route. */
+function drawLegs(d) {
+  const r = d ? S.routes[d] : null, items = d ? S.plan.items.filter(i => i.day === d) : [];
+  const ready = !!(r && !r.pending && r.coords?.length && r.legs?.length && items.length);
+  syncGroup('legs', ready ? `${d}:${r.sig}` : '', () => {
+    if (!ready) return;
+    const cum = [0];
+    for (let k = 1; k < r.coords.length; k++) cum.push(cum[k - 1] + hav({ lat: r.coords[k - 1][0], lon: r.coords[k - 1][1] }, { lat: r.coords[k][0], lon: r.coords[k][1] }));
+    const scale = (r.dist || cum[cum.length - 1]) / (cum[cum.length - 1] || 1);   // route kilometres per geometry kilometre
+    const at = km => { const t = km / scale; let i = 0; while (i < cum.length - 1 && cum[i] < t) i++; return r.coords[i]; };
+    const color = DAY_COLORS[(d - 1) % DAY_COLORS.length];
+    let acc = 0;
+    r.legs.slice(0, items.length + 1).forEach((leg, i) => {
+      const cands = [.5, .4, .6, .3, .7].map(f => { const c = at(acc + leg.dist * f); return [c[1], c[0]]; });
+      acc += leg.dist;
+      const back = i === items.length;
+      const m = addMarker('legs', { lat: cands[0][1], lon: cands[0][0], z: 480, interactive: false,
+        html: `<div class="lgb ${back ? 'back' : ''}" style="--c:${color}" title="${i === 0 ? 'From your base' : back ? 'Back to your base' : `Stop ${i} to stop ${i + 1}`}"><b>${back ? '↩ ' : ''}${fmtKm(leg.dist)}</b><span>${fmtMin(leg.dur)}</span></div>` });
+      m._cands = cands;
+    });
+  });
+}
+
+/** Name tags for the numbered pins, placed so that none covers another tag or a pin: right, left, above, then below.
+    A tag with no free spot stays hidden (its stop is still numbered, listed in the banner and in the panel). */
+let lblRaf = 0;
+function placeLabels() { if (!lblRaf) lblRaf = requestAnimationFrame(() => { lblRaf = 0; placeLabelsNow(); }); }   // at most once a frame
+function placeLabelsNow() {
+  if (!map || $('#map').classList.contains('far')) return;
+  const nodes = [...document.querySelectorAll('#map .np:not(.dim)')];
+  if (!nodes.length) return;
+  const mks = [...(groups.plan || []), ...(groups.page || [])], legs = groups.legs || [];
+  const items = nodes.map(el => {
+    const m = mks.find(mk => mk.getElement().contains(el)), ll = m?.getLngLat();
+    return ll && { el, pt: map.project(ll), lbl: el.querySelector('.nl'), n: +el.dataset.n };
+  }).filter(Boolean).sort((a, b) => a.n - b.n);
+  // 1) writes: reset every tag and badge; 2) every layout read in one go; 3) placement maths; 4) writes again
+  const legEls = legs.map(m => { const el = m.getElement().firstElementChild; el.style.display = ''; return el; });
+  items.forEach(i => { if (i.lbl) i.lbl.className = 'nl'; });
+  const box = $('#map').getBoundingClientRect(), top = bannerGap() - 20;
+  const legWH = legEls.map(el => [el.offsetWidth, el.offsetHeight]);
+  items.forEach(i => { if (i.lbl) { i.w = i.lbl.offsetWidth; i.h = i.lbl.offsetHeight; } });
+  const R = 17, G = 6, boxes = items.map(i => ({ x: i.pt.x - R, y: i.pt.y - R, w: 2 * R, h: 2 * R }));   // every pin is an obstacle
+  const hit = (a, b) => a.x < b.x + b.w + 2 && a.x + a.w + 2 > b.x && a.y < b.y + b.h + 2 && a.y + a.h + 2 > b.y;
+  const placed = [];
+  // distance badges first: each takes the first spot along its stretch of road that is clear of pins and other badges
+  const legAt = legs.map((m, k) => {
+    const [w, h] = legWH[k];
+    for (const c of m._cands || []) {
+      const pt = map.project(c), r = { x: pt.x - w / 2, y: pt.y - h / 2, w, h };
+      if (r.x < 4 || r.y < top || r.x + w > box.width - 4 || r.y + h > box.height - 4) continue;
+      if (boxes.some(o => hit(r, o)) || placed.some(o => hit(r, o))) continue;
+      placed.push(r); return c;
+    }
+    return null;   // no clear spot at this zoom: the banner and the page still give the distance
+  });
+  items.forEach(i => {
+    if (!i.lbl) return;
+    const w = i.w, h = i.h;
+    const spots = {
+      r: { x: i.pt.x + R + G, y: i.pt.y - h / 2 }, l: { x: i.pt.x - R - G - w, y: i.pt.y - h / 2 },
+      t: { x: i.pt.x - w / 2, y: i.pt.y - R - G - h }, b: { x: i.pt.x - w / 2, y: i.pt.y + R + G },
+    };
+    for (const k of ['r', 'l', 't', 'b']) {
+      const s = spots[k], r = { x: s.x, y: s.y, w, h };
+      if (r.x < 8 || r.y < top || r.x + w > box.width - 8 || r.y + h > box.height - 8) continue;   // off the map or under the banner
+      if (placed.some(o => hit(r, o)) || boxes.some(o => hit(r, o) && !(Math.abs(o.x + R - i.pt.x) < 1 && Math.abs(o.y + R - i.pt.y) < 1))) continue;
+      i.side = k; placed.push(r); return;
+    }
+  });
+  legs.forEach((m, k) => { if (legAt[k]) m.setLngLat(legAt[k]); else legEls[k].style.display = 'none'; });
+  items.forEach(i => { if (i.side) i.lbl.classList.add('on', 'p-' + i.side); });
+}
+
+/* ---------- the story: Getting there, then each day, told on the map ---------- */
+let storyTimer;
+function stopStoryPlay() { S.story.playing = false; clearTimeout(storyTimer); }
+const daysWithStops = () => Array.from({ length: S.plan.days }, (_, i) => i + 1).filter(d => S.plan.items.some(i => i.day === d));
+
+/** Open a page of the trip (overview, getting there, stay, a day, eat, tips, cost): the panel and the map change together. */
+function storyGo(step, { keepPlay = false } = {}) {
+  if (!keepPlay) stopStoryPlay();
+  S.story.step = step; jSig = '';
+  closePopup();
+  if (S.tab !== 'plan') setTab('plan', true);
+  syncFar(); renderContent(); refreshMarkers();
+  const c = $('#content');
+  if (getComputedStyle(c).overflowY === 'visible') window.scrollTo({ top: 0, behavior: reduceMotion() ? 'auto' : 'smooth' }); else c.scrollTop = 0;
+  storyFit(step);
+  announce(stepTitle(step));
+  save();
+}
+const STEP_TITLE = { all: 'Overview', getting: 'Getting there', stay: 'Where to stay', eat: 'What to eat', know: 'Good to know', cost: 'Estimated cost' };
+const stepTitle = s => STEP_TITLE[s] || (s.startsWith('day:') ? `Day ${s.slice(4)}, ${dayLabel(+s.slice(4))}` : '');
+function storyFit(step) {
+  if (!S.trip || !map) return;
+  const pad = { top: bannerGap(), bottom: 70, left: 70, right: 70 };
+  if (step.startsWith('day:')) {
+    const d = +step.slice(4), pts = S.plan.items.filter(i => i.day === d).map(i => [i.place.lat, i.place.lon]);
+    if (S.base) pts.push([S.base.lat, S.base.lon]);
+    fitPts(pts, { pad, maxZoom: 14.5 });
+  } else if (step === 'stay' || step === 'eat') {
+    const pts = (typeof Brief !== 'undefined' ? Brief.pins(step) : []).map(p => [p.lat, p.lon]);
+    if (S.base) pts.push([S.base.lat, S.base.lon]);
+    fitPts(pts, { pad, maxZoom: 14.5 });
+  } else fitJourney();
+}
+function storyPlay() {
+  if (S.story.playing) { stopStoryPlay(); renderStory(); return; }
+  const steps = ['getting', ...daysWithStops().map(d => `day:${d}`), 'all'];
+  let i = 0; S.story.playing = true;
+  const next = () => {
+    if (!S.story.playing) return;
+    if (i >= steps.length) { stopStoryPlay(); renderStory(); return; }
+    storyGo(steps[i++], { keepPlay: true });
+    storyTimer = setTimeout(next, 6500);
+  };
+  next();
+}
+
+/** The banner across the top of the map says, in words, what the page on show covers (written in js/brief.js). */
+function renderStory() {
+  const el = $('#story'); if (!el) return;
+  if (!storyVisible() || typeof Brief === 'undefined') { el.hidden = true; return; }
+  if (S.story.step.startsWith('day:') && +S.story.step.slice(4) > S.plan.days) S.story.step = 'all';
+  el.hidden = false;
+  const html = Brief.banner(S.story.step, S.story.playing);
+  if (el._html !== html) keepFocus(el, () => { el.innerHTML = el._html = html; });   // rebuild only when something changed
+}
+
+/** The rail beside the panel: the whole trip as steps, the one on show marked. */
+function renderRail() {
+  const el = $('#rail'); if (!el) return;
+  const html = S.trip && typeof Brief !== 'undefined' ? Brief.rail(S.story.step) : '';
+  if (el._html !== html) keepFocus(el, () => { el.innerHTML = el._html = html; });
+}
+
+/* ---------- keeping keyboard focus across a re-render ---------- */
+const FOCUS_ATTRS = ['data-act', 'data-cb', 'data-share', 'data-f', 'data-cat', 'data-key', 'data-step', 'data-id', 'data-day', 'data-tab', 'data-k', 'data-v', 'data-q', 'name'];
+/** A selector that finds "the same" control after its HTML is rebuilt: its id, else its data attributes. */
+function focusSel(el) {
+  if (!el || el === document.body) return '';
+  if (el.id) return '#' + CSS.escape(el.id);
+  const parts = FOCUS_ATTRS.filter(a => el.hasAttribute(a)).map(a => `[${a}="${CSS.escape(el.getAttribute(a))}"]`);
+  return parts.length ? el.tagName.toLowerCase() + parts.join('') : '';
+}
+/** Rewrite `el` with `write()`, then put focus (and a text field's caret) back on the matching control. */
+function keepFocus(el, write) {
+  const ae = document.activeElement, inside = !!ae && ae !== el && el.contains(ae);
+  const sel = inside ? focusSel(ae) : '';
+  let caret = null;
+  try { if (inside && typeof ae.selectionStart === 'number') caret = [ae.selectionStart, ae.selectionEnd]; } catch { /* not a text field */ }
+  write();
+  if (!sel || (document.activeElement && document.activeElement !== document.body)) return;
+  const n = el.querySelector(sel); if (!n) return;
+  n.focus({ preventScroll: true });
+  if (caret) try { n.setSelectionRange(caret[0], caret[1]); } catch { /* not a text field */ }
+}
+
+/* ---------- numbering and photos for the stops ---------- */
+/** One running number across the whole trip (1, 2, 3 … never repeating per day), so every stop has its own label. */
+function stopNumbers() {
+  const m = {}; let n = 0;
+  for (let d = 1; d <= S.plan.days; d++) S.plan.items.filter(i => i.day === d).forEach(i => { m[i.key] = ++n; });
+  return m;
+}
+const thumbHtml = p => { const pi = placeIcon(p), src = httpUrl(p.img); return src ? `<img src="${esc(src)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<span class="ph" style="background:${pi.color}">${ico(pi.ic)}</span>`; };
+
+/** Look up a photo for every stop that has none (Wikipedia / Wikimedia Commons), a few at a time. */
+const imgTried = new Set();
+let imgTimer;
+let imgJobs = Promise.resolve();
+const ensureImages = () => (imgJobs = Promise.all([imgJobs, runImages()]));   // resolves when every lookup started so far is done
+async function runImages() {
+  if (!S.trip) return;
+  const token = S.token, hint = S.trip.to.city || S.trip.to.name, todo = S.plan.items.filter(i => !i.place.img && !imgTried.has(i.key));
+  todo.forEach(i => imgTried.add(i.key));
+  let k = 0;
+  const refresh = () => { if (token !== S.token) return; clearTimeout(imgTimer); imgTimer = setTimeout(() => { drawPlan(); renderStory(); if (S.tab === 'plan') renderContent(); save(); }, 200); };
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (k < todo.length) {
+      const it = todo[k++];
+      const r = await API.placeImage(it.place, hint).catch(() => null);
+      if (r) { it.place.img = r.url; it.place.imgPage = r.page; it.place.imgCredit = r.credit; refresh(); }
+    }
+  }));
 }
 
 function drawSearch() {
@@ -448,7 +767,7 @@ function focusPlace(key) {
   showPopup(p.lon, p.lat, (markers[key]?.popup || (() => popupHtml(p)))());
 }
 function flashCard(key) {
-  const el = document.querySelector(`.pcard[data-key="${key}"]`);
+  const el = document.querySelector(`.pcard[data-key="${CSS.escape(String(key))}"]`);
   if (!el) return;
   el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1600);
@@ -462,7 +781,8 @@ function subtype(cat, t) {
     if (t.amenity === 'bus_station') return 'bus station';
     return 'railway station';
   }
-  return t.tourism || t.historic || t.amenity || t.shop || t.leisure || 'place';
+  if (t.amenity === 'place_of_worship') return 'place_of_worship';
+  return t.tourism || t.historic || t.amenity || t.shop || t.leisure || t.natural || (t.waterway === 'dam' ? 'dam' : '') || 'place';
 }
 
 function normalize(cat, e) {
@@ -470,11 +790,15 @@ function normalize(cat, e) {
   const lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon;
   const name = t['name:en'] || t.name;
   if (lat == null || lon == null || !name) return null;
-  const p = { key: `${cat}:${e.type[0]}${e.id}`, cat, name, lat, lon, tags: t, sub: subtype(cat, t) };
-  p.chips = [pretty(p.sub)];
+  const p = { key: e.key || `${cat}:${e.type[0]}${e.id}`, cat, name, lat, lon, tags: t, sub: subtype(cat, t) };
+  p.chips = [cat === 'see' ? kindLabel(p) : pretty(p.sub)];
   if (cat === 'food' && t.cuisine) t.cuisine.split(';').slice(0, 3).forEach(c => p.chips.push(pretty(c.trim())));
   p.chips = [...new Set(p.chips)];
-  p.notable = !!(t.wikidata || t.wikipedia);
+  p.score = e.score || 0;   // from the local pack: how well known the place is (Wikipedia, Wikivoyage, tags)
+  p.notable = !!(t.wikidata || t.wikipedia) || p.score >= 4;
+  if (e.blurb) p.blurb = e.blurb;
+  if (e.img) { p.img = e.img; p.imgCredit = 'Wikipedia'; if (e.wiki) p.imgPage = 'https://en.wikipedia.org/wiki/' + encodeURIComponent(e.wiki.replace(/ /g, '_')); }
+  if (e.voyage) p.voyage = e.voyage;
   seedDist(p);
   return p;
 }
@@ -486,27 +810,34 @@ function seedDist(p) {
   p.approx = true;
 }
 
+const catSeq = {};   // per category: only the newest load (say, after a radius change) may write its results
 async function loadCat(cat, force) {
-  if (!S.trip || S.loading[cat] || (S.places[cat] && !force)) return;
-  const token = S.token;
+  if (!S.trip || (!force && (S.loading[cat] || S.places[cat]))) return;
+  const token = S.token, seq = catSeq[cat] = (catSeq[cat] || 0) + 1, stale = () => token !== S.token || seq !== catSeq[cat];
   S.loading[cat] = true; S.errors[cat] = null; uiUpdate(cat);
   try {
     const C = CATEGORIES[cat], c = S.trip.to, r = S.radius[cat] ?? C.radius;
     let els;
     S.notes[cat] = '';
-    try { els = await API.places(C.groups, c.lat, c.lon, r); }
-    catch (e) {
-      if (token !== S.token) return;
+    const LIMIT = { see: 400, stay: 300, food: 300, shop: 250, transit: 200 };
+    try {
+      if (typeof PACK === 'undefined') throw new Error('no local pack');
+      els = (await PACK.places(cat, c.lat, c.lon, r / 1000)).sort((a, b) => b.score - a.score).slice(0, LIMIT[cat] || 300);   // from the local pack
+    } catch {
+      try { els = await API.places(C.groups, c.lat, c.lon, r); }
+      catch (e) {
+      if (stale()) return;
       S.notes[cat] = 'The main map-data server is busy, so this list comes from a backup source and may be shorter.';
       uiUpdate(cat);
       els = await API.nominatimPlaces(FALLBACK_TERMS[cat], c.lat, c.lon, r);
+      }
     }
-    if (token !== S.token) return;
+    if (stale()) return;
     const seen = new Set();
     S.places[cat] = els.map(e => normalize(cat, e)).filter(p => p && !seen.has(p.key) && seen.add(p.key));
     if (!S.places[cat].length) S.errors[cat] = 'Nothing found in this radius – try a larger one.';
   } catch (e) {
-    if (token !== S.token) return;
+    if (stale()) return;
     S.errors[cat] = e.message;
   }
   S.loading[cat] = false;
@@ -541,7 +872,7 @@ function visible(cat) {
   const by = {
     dist: (a, b) => a.dist - b.dist,
     name: (a, b) => a.name.localeCompare(b.name),
-    notable: (a, b) => (b.notable - a.notable) || (a.dist - b.dist),
+    notable: (a, b) => ((b.score || 0) - (a.score || 0)) || (b.notable - a.notable) || (a.dist - b.dist),
   };
   return list.sort(by[F.sort] || by.dist);
 }
@@ -566,11 +897,12 @@ function stayPrice(base) {
 /** Price of ONE unit (person, car, night…). ctx: { cls, km, interstate }. */
 function priceOf(kind, base, ctx = {}) {
   if (kind === 'stay') return stayPrice(base);
-  let rules = S.region.tax[kind];
-  if (!Array.isArray(rules)) rules = rules[ctx.cls || 'ac'];
+  let rules = S.region.tax[kind] || [];
+  if (!Array.isArray(rules)) rules = rules[ctx.cls] || rules.ac || [];
   const lines = []; let total = base;
   for (const r of rules) {
     if (r.if === 'interstate' && !ctx.interstate) continue;
+    if (r.if === 'ac' && (ctx.cls || 'ac') !== 'ac') continue;   // e.g. bus GST: AC coaches only, so the non-AC (low) fare carries none
     const amt = r.pct ? total * r.pct : r.perKm ? r.perKm * (ctx.km || 0) : (r.flat || 0);
     if (amt > 0.5) { lines.push({ label: r.label, amt }); total += amt; }
   }
@@ -590,53 +922,129 @@ function regionFor(trip) { return trip.to.cc === 'IN' ? REGIONS.IN : REGIONS.DEF
 function activateTrip(restore) {
   const T = S.trip;
   S.region = regionFor(T);
+  API.setRoadFactor(S.region.roadFactor || 1);
   S.token++;
   S.mode = null; S.search = freshSearch(); S.along = freshAlong(); jSig = '';
+  stopStoryPlay(); S.story.step = restore && S.story.step ? S.story.step : 'all';
   $('#gsearch').value = ''; $('#gclear').hidden = true;
+  // everything fetched belongs to the trip it was fetched for (restore: the plan, base and choices are kept)
+  S.places = {}; S.loading = {}; S.errors = {}; S.notes = {}; S.filters = {}; S.limit = {}; S.radius = {};
+  S.reach = null; S.guide = null; S.weather = null; S.routes = {};
   if (!restore) {
-    S.places = {}; S.loading = {}; S.errors = {}; S.notes = {}; S.filters = {}; S.limit = {}; S.radius = {};
-    S.reach = null; S.guide = null; S.weather = null; S.routes = {};
+    S.stayPick = null; S.bookCtx = null;
     S.plan = { days: nights() + 1, items: [], active: 1 };
     S.base = { name: `${T.to.name} centre`, lat: T.to.lat, lon: T.to.lon, custom: false };
   }
+  S.base ||= { name: `${T.to.name} centre`, lat: T.to.lat, lon: T.to.lon, custom: false };
+  S.plan.items.forEach(i => { if (i.place.dist == null) seedDist(i.place); });
+  syncDays(false);
   S.layers = new Set();
   map.flyTo({ center: [T.to.lon, T.to.lat], zoom: 10, duration: reduceMotion() ? 0 : 1200 });
-  setTab(restore && S.tab !== 'search' ? S.tab : 'overview', true);
-  loadCat('see');
+  setTab(restore && S.tab !== 'search' ? S.tab : 'plan', true);
+  loadCat('see'); loadCat('stay'); loadCat('food');
   loadReach();
   loadGuide();
   loadWeather();
-  S.plan.items.length && Array.from({ length: S.plan.days }, (_, i) => ensureRoute(i + 1));
+  S.plan.items.length && Array.from({ length: S.plan.days }, (_, i) => ensureRoute(i + 1)); ensureImages();
   save();
+}
+
+/** OSRM's "no road joins these two" (an island, overseas, an end far from any road), as opposed to a failed request. */
+const noRoadErr = e => (typeof API.isNoRoute === 'function' ? API.isNoRoute(e) : /NoRoute|NoSegment/i.test(e?.message || ''));
+/** A guessed road only makes sense for a drive that could exist: same country, and not across a continent. */
+const roadPlausible = (a, b) => hav(a, b) <= 1500 && !(a.cc && b.cc && a.cc !== b.cc);
+
+/** When the routing service does not answer, the road options stay on offer with an estimate (marked approx.). */
+async function roadGuess(a, b) {
+  if (typeof API.roadEstimate === 'function') {
+    try { const g = await API.roadEstimate(a, b); if (g && Number.isFinite(g.dist) && Number.isFinite(g.dur)) return g; } catch { /* the simple estimate below */ }
+  }
+  const dist = hav(a, b) * 1.3;
+  return { dist, dur: dist / 45 * 60, estimated: true };
 }
 
 async function loadReach() {
   const token = S.token, { from, to } = S.trip;
-  const R = S.reach = { air: hav(from, to), road: null, roadTime: null, coords: null, airports: { from: [], to: [] }, stations: [], loading: true };
+  // railTo / railFrom: the nearest railway station within 60 km of each end. undefined while looking, null when there is
+  // none (no train is offered), false when the lookup failed (the train stays on offer), else { name, d }.
+  const R = S.reach = { air: hav(from, to), road: null, roadTime: null, coords: null, airports: { from: [], to: [] }, stations: [], loading: true, railTo: undefined, railFrom: undefined };
   uiUpdate('reach');
   try {
     const r = await API.osrmRoute([from, to], true);
     if (token === S.token) { R.road = r.dist; R.roadTime = r.dur; R.coords = r.coords; }
-  } catch { /* overseas / no road */ }
+  } catch (e) {
+    // "NoRoute"/"NoSegment" is the router's answer that no road joins the two (islands, overseas): flights only, and no
+    // estimate. Anything else is a failed request, and an estimate keeps the road options on offer, but only for a drive
+    // that could exist. The estimate's straight line is not drawn as a road, and searching along the way stays off.
+    if (token === S.token && noRoadErr(e)) R.noRoad = true;
+    else if (token === S.token && roadPlausible(from, to)) { const g = await roadGuess(from, to); if (token === S.token) { R.road = g.dist; R.roadTime = g.dur; R.estimated = true; } }
+  }
   if (token !== S.token) return;
-  if (onJourneyTab()) { uiUpdate('reach'); fitJourney(); }
+  if (onJourneyView()) { uiUpdate('reach'); fitJourney(); }
   const ap = (c, r) => API.airports(c.lat, c.lon, r)
     .catch(() => API.nominatimPlaces(['airport'], c.lat, c.lon, r).then(l => l.filter(e => /airport|airfield|aerodrome/i.test(e.tags.name))))
     .then(els => els.map(e => ({
       name: e.tags['name:en'] || e.tags.name, iata: e.tags.iata || '', lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon,
     })).filter(a => a.lat != null).map(a => ({ ...a, d: hav(c, a) })).sort((a, b) => a.d - b.d).slice(0, 3)).catch(() => []);
-  const a1 = await ap(from, 100000), a2 = await ap(to, 100000);
+  R.transitLoading = true;
+  const redraw = () => { uiUpdate('reach'); if (S.tab === 'plan' && S.story.step === 'getting') { renderContent(); refreshMarkers(); } };
+  // airports start now, in parallel; they join the page when found
+  const wide = c => ap(c, 100000).then(l => l.length ? l : ap(c, 250000));   // a town with no airport nearby still gets its nearest ones
+  Promise.all([wide(from), wide(to)]).then(([a1, a2]) => { if (token !== S.token) return; R.airports = { from: a1, to: a2 }; R.loading = false; redraw(); });
+  // the stations come first and fast (local data pack); bus stops need the network, so they join the list when they arrive
+  const t = await nearTransit(to);
   if (token !== S.token) return;
-  R.airports = { from: a1, to: a2 };
+  R.near = { ...t, stops: [] }; R.stations = [...t.rail, ...t.bus].sort((a, b) => a.d - b.d);
+  redraw();
+  R.nearFrom = await nearTransit(from);
+  if (token !== S.token) return;
+  R.transitLoading = false;
+  redraw();
+  nearBusStops(to, t).then(stops => { if (token === S.token) { R.near.stops = stops; R.stopsDone = true; redraw(); } });
+  // the train is offered only with a railway station within reach of both ends (Leh and Port Blair have none)
+  const [rt, rf] = await Promise.all([nearestRail(to, t.rail), nearestRail(from, R.nearFrom.rail)]);
+  if (token !== S.token) return;
+  R.railTo = rt; R.railFrom = rf;
+  redraw();
+}
+
+const RAIL_KM = 60;
+/** The nearest railway station within 60 km: { name, d }, null when there is none, false when the lookup failed. */
+async function nearestRail(c, near) {
+  if (near?.length) return { name: near[0].name, d: near[0].d };
   try {
-    const els = await API.stations(to.lat, to.lon, 12000)
-      .catch(() => API.nominatimPlaces(['railway station', 'bus station'], to.lat, to.lon, 12000));
-    R.stations = els.map(e => ({ name: e.tags['name:en'] || e.tags.name, sub: e.tags.amenity === 'bus_station' ? 'bus station' : 'railway station', lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon, code: e.tags.ref || e.tags['railway:ref'] }))
-      .filter(a => a.lat != null).map(a => ({ ...a, d: hav(to, a) })).sort((a, b) => a.d - b.d).slice(0, 6);
+    const els = await API.stations(c.lat, c.lon, RAIL_KM * 1000);
+    const best = (els || []).filter(e => e.tags?.railway === 'station' && (e.tags['name:en'] || e.tags.name))
+      .map(e => ({ name: e.tags['name:en'] || e.tags.name, lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon })).filter(a => a.lat != null)
+      .map(a => ({ name: a.name, d: hav(c, a) })).sort((a, b) => a.d - b.d)[0];
+    return best && best.d <= RAIL_KM ? best : null;
+  } catch { return false; }   // not in the pack and Overpass down: unknown, so the train stays on offer
+}
+
+/** The nearest railway stations, bus stations and (optionally) named bus stops around a place, nearest first. */
+async function nearTransit(c) {
+  const sub = e => e.tags.railway === 'station' ? 'railway station' : e.tags.highway === 'bus_stop' ? 'bus stop' : 'bus station';
+  const shape = els => {
+    const seen = new Set(), out = [];
+    els.map(e => ({ name: e.tags['name:en'] || e.tags.name, sub: sub(e), lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon, code: e.tags.ref || e.tags['railway:ref'] || '', tags: e.tags }))
+      .filter(a => a.name && a.lat != null && !/work ?shop|garage|parking|godown|yard/i.test(a.name)).map(a => ({ ...a, d: hav(c, a) })).sort((a, b) => a.d - b.d)
+      .forEach(a => { const k = a.sub + ':' + a.name.toLowerCase(); if (!seen.has(k)) { seen.add(k); out.push(a); } });   // OSM often maps one station twice
+    return out;
+  };
+  let list = [];
+  try {
+    list = shape(await API.stations(c.lat, c.lon, 12000)
+      .catch(() => API.nominatimPlaces(['railway station', 'bus station'], c.lat, c.lon, 12000)));
   } catch { /* optional */ }
-  if (token !== S.token) return;
-  R.loading = false;
-  uiUpdate('reach');
+  return { rail: list.filter(a => a.sub === 'railway station').slice(0, 4), bus: list.filter(a => a.sub === 'bus station').slice(0, 4), shape };
+}
+
+/** Named bus stops in the centre (the data pack only holds stations, so this asks Overpass; best effort). */
+async function nearBusStops(c, t) {
+  try {
+    const have = new Set([...t.rail, ...t.bus].map(a => a.name.toLowerCase()));
+    return t.shape(await API.busStops(c.lat, c.lon, 2500)).filter(a => !have.has(a.name.toLowerCase())).slice(0, 4);
+  } catch { return []; }   // Overpass is often busy: the stations above still stand
 }
 
 async function loadGuide() {
@@ -688,26 +1096,31 @@ function calcModes() {
       unit: 'per person, one-way', per: perPerson,
       note: `Door-to-door includes ~${f.overhead / 60} h for airport transfers, check-in & security. Fares swing a lot with booking date.` });
   }
-  if (road && domestic) {
+  if (road && domestic && !rc.noRoad && (!rc.estimated || roadPlausible(T.from, T.to))) {
     const { train: tr, bus, cab, selfDrive: sd } = R;
-    if (road >= tr.minKm && road <= tr.maxKm) {
+    const approx = rc.estimated ? ' The road distance is approximate: the routing service did not answer.' : '';
+    // a railway station within 60 km of both ends; while that is still being looked up the train waits (no flashing)
+    const rail = rc.railTo !== undefined && rc.railFrom !== undefined && rc.railTo !== null && rc.railFrom !== null;
+    if (rail && road >= tr.minKm && road <= tr.maxKm) {
       add({ id: 'train', ico: 'train', name: 'Train', time: road / tr.speed * 60 + 45, kind: 'train', lo: tr.base + tr.lo * road, hi: tr.base + tr.hi * road, units: pax,
-        ctx: { lo: { cls: 'sl' }, hi: { cls: 'ac' }, mid: { cls: 'ac' } }, unit: 'per person, AC class', per: perPerson,
-        note: 'Low end is a basic sleeper-type class, high end a premium AC class. Check station-to-hotel transfer time. The map shows the road corridor, not the rail line.' });
+        ctx: { lo: { cls: 'sl' }, hi: { cls: 'ac' }, mid: { cls: 'ac' } }, unit: 'per person, Sleeper to AC', per: perPerson,
+        note: 'Low end is a basic sleeper-type class, high end a premium AC class. Check station-to-hotel transfer time. The map shows the road corridor, not the rail line.' + approx });
     }
     if (road >= bus.minKm && road <= bus.maxKm) {
       add({ id: 'bus', ico: 'bus', name: 'Bus', time: road / bus.speed * 60 + 20, kind: 'bus', lo: bus.base + bus.lo * road, hi: bus.base + bus.hi * road, units: pax,
-        unit: 'per person', per: perPerson, note: 'Sleeper & AC coaches run overnight on many routes.' });
+        ctx: { lo: { cls: 'nonac' }, hi: { cls: 'ac' }, mid: { cls: 'ac' } }, unit: 'per person, non-AC to AC', per: perPerson, note: 'Sleeper & AC coaches run overnight on many routes.' + approx });
     }
     const cars = Math.ceil(pax / cab.seats), cost = Math.max(cab.min, cab.perKm * road);
-    add({ id: 'cab', ico: 'car', name: 'Cab (one-way drop)', time: road / cab.speed * 60 + 10, kind: 'cab', lo: cost * .9, hi: cost * 1.35, units: cars,
+    // same driving time the map shows, plus a 20-minute break for every 4 hours at the wheel
+    const driveMin = rc.roadTime ? rc.roadTime + Math.floor(rc.roadTime / 240) * 20 : road / cab.speed * 60;
+    add({ id: 'cab', ico: 'car', name: 'Cab (one-way drop)', time: driveMin + 10, kind: 'cab', lo: cost * .9, hi: cost * 1.35, units: cars,
       ctx: { km: road, interstate }, unit: 'per car', per: (a, b) => `${range(a, b)} for ${cars} car${cars > 1 ? 's' : ''}, all-in`,
-      note: `Door-to-door and flexible stops. Tolls${interstate ? ' and an inter-state permit' : ''} are included; parking and night charges may be extra.` });
+      note: `Door-to-door and flexible stops. Tolls${interstate ? ' and an inter-state permit' : ''} are included; parking and night charges may be extra.${approx}` });
     if (road <= sd.maxKm) {
       const days = nights() + 1;
-      add({ id: 'self', ico: 'key', name: 'Self-drive (round trip)', time: road / cab.speed * 60, kind: 'rental', lo: sd.perDay * days * .85, hi: sd.perDay * days * 1.4, units: cars, roundTrip: true,
+      add({ id: 'self', ico: 'key', name: 'Self-drive (round trip)', time: driveMin, kind: 'rental', lo: sd.perDay * days * .85, hi: sd.perDay * days * 1.4, units: cars, roundTrip: true,
         ctx: { km: road }, unit: `per car, ${days} days`, per: (a, b) => `${range(a, b)} for the whole trip, all-in`,
-        note: `Rental for ${days} days plus GST, fuel and tolls both ways; you keep the car at the destination. A refundable deposit is usually held on top.` });
+        note: `Rental for ${days} days plus GST, fuel and tolls both ways; you keep the car at the destination. A refundable deposit is usually held on top.${approx}` });
     }
   }
   const fast = Math.min(...out.filter(m => m.id !== 'self').map(m => m.time));
@@ -718,7 +1131,7 @@ function calcModes() {
 
 function calcBudget() {
   const T = S.trip, R = S.region, pax = T.travelers, tier = T.tier, n = nights(), days = n + 1;
-  const cheapest = calcModes().find(m => m.cheapest);
+  const cheapest = activeMode();   // the mode the traveller picked, else the recommended one (the same one the map shows)
   const rooms = Math.ceil(pax / 2);
   const row = (k, ic, kind, lo, hi, sub, mult = 1) => ({
     k, ic, sub, lo: priceOf(kind, lo).total * mult, hi: priceOf(kind, hi).total * mult, tax: priceOf(kind, (lo + hi) / 2).tax * mult,
@@ -726,9 +1139,11 @@ function calcBudget() {
   const trips = cheapest ? (cheapest.roundTrip ? 1 : 2) : 0;
   const rows = [
     { k: 'Getting there & back', ic: 'plane', sub: cheapest?.name, lo: (cheapest?.lo || 0) * trips, hi: (cheapest?.hi || 0) * trips, tax: (cheapest?.taxMid || 0) * trips },
-    row('Stay', 'bed', 'stay', R.stay.hotel * tier * .7, R.stay.hotel * tier * 1.4, `${rooms} room${rooms > 1 ? 's' : ''} × ${n} night${n > 1 ? 's' : ''}, incl. room taxes`, n * rooms),
+    S.stayPick
+      ? row('Stay', 'bed', 'stay', S.stayPick.base * .9, S.stayPick.base * 1.2, `${S.stayPick.name}: ${S.stayPick.perBed ? pax + ' bed' + (pax > 1 ? 's' : '') : rooms + ' room' + (rooms > 1 ? 's' : '')} × ${n} night${n > 1 ? 's' : ''}`, n * (S.stayPick.perBed ? pax : rooms))
+      : row('Stay', 'bed', 'stay', R.stay.hotel * tier * .7, R.stay.hotel * tier * 1.4, `${rooms} room${rooms > 1 ? 's' : ''} × ${n} night${n > 1 ? 's' : ''}, incl. room taxes`, n * rooms),
     row('Food', 'utensils', 'food', R.food * tier * pax * days * .8, R.food * tier * pax * days * 1.25, 'incl. GST & service charge'),
-    row('Local transport', 'car', 'ride', R.local * Math.ceil(pax / 3) * days * .8, R.local * Math.ceil(pax / 3) * days * 1.4 * tier, 'cabs & autos, incl. tax'),
+    row('Local transport', 'car', 'ride', R.local * Math.ceil(pax / 3) * days * .8 * tier, R.local * Math.ceil(pax / 3) * days * 1.4 * tier, 'cabs & autos, incl. tax'),
     row('Sights & shopping', 'bag', 'act', R.act * pax * days * tier * .7, R.act * pax * days * tier * 1.5, 'entry fees incl. tax'),
   ];
   const lo = rows.reduce((s, r) => s + r.lo, 0), hi = rows.reduce((s, r) => s + r.hi, 0), tax = rows.reduce((s, r) => s + r.tax, 0);
@@ -738,15 +1153,16 @@ function calcBudget() {
 /* ============================== views ============================== */
 function uiUpdate(cat) {
   renderLayerBar();
-  if (S.tab === 'overview' || S.tab === 'reach') { if (cat === 'reach' || cat === 'overview' || S.tab === 'overview') renderContent(); }
+  if (S.tab === 'plan' || S.tab === 'reach') { if (cat === 'reach' || cat === 'overview' || cat === 'stay' || cat === 'food' || S.tab === 'plan') renderContent(); }
   (TAB_CATS[S.tab] || []).forEach(refreshList);
   refreshMarkers();
 }
 
 function renderTabs() {
-  const cur = groupOf(S.tab)?.id;
+  const cur = groupOf(S.tab)?.id, focusId = GROUPS.some(g => g.id === cur) ? cur : GROUPS[0].id;   // one tab is always reachable with Tab
   $('#tabs').innerHTML = GROUPS.map(g =>
-    `<button class="tab ${cur === g.id ? 'on' : ''}" role="tab" data-act="tab" data-tab="${g.id}">${ico(g.ico)}${g.label}</button>`).join('');
+    `<button class="tab ${cur === g.id ? 'on' : ''}" id="tab-${g.id}" role="tab" aria-selected="${cur === g.id}" aria-controls="content" tabindex="${g.id === focusId ? 0 : -1}" data-act="tab" data-tab="${g.id}">${ico(g.ico)}<span>${g.label}</span></button>`).join('');
+  if (cur) $('#content').setAttribute('aria-labelledby', 'tab-' + cur); else $('#content').removeAttribute('aria-labelledby');
 }
 
 function renderLayerBar() {
@@ -758,7 +1174,9 @@ function renderLayerBar() {
 
 let enterTimer;
 function setTab(tab, silent) {
+  if (tab === 'overview') tab = 'plan';   // the old overview is now the Trip Book
   S.tab = tab;
+  $('.panel').dataset.mode = groupOf(tab)?.id || (tab === 'search' ? 'explore' : 'plan');
   jSig = '';
   const g = groupOf(tab); if (g) lastLeaf[g.id] = tab;
   $('#content').classList.add('enter'); clearTimeout(enterTimer); enterTimer = setTimeout(() => $('#content').classList.remove('enter'), 600);
@@ -768,22 +1186,34 @@ function setTab(tab, silent) {
   cats.forEach(c => S.places[c] ? fitCat(c) : loadCat(c));
   renderLayerBar(); renderContent(); refreshMarkers();
   if (onJourneyTab() && S.trip) fitJourney();
-  if (tab === 'plan') for (let d = 1; d <= S.plan.days; d++) ensureRoute(d);
+  if (tab === 'plan') {
+    for (let d = 1; d <= S.plan.days; d++) ensureRoute(d);
+    if (storyVisible()) storyFit(S.story.step);
+  } else stopStoryPlay();
   $('#content').scrollTop = 0;
   if (!silent) save();
 }
 
-function renderContent() {
-  const V = { overview: viewOverview, search: viewSearch, reach: viewReach, along: viewAlong, stay: () => viewCat('stay'), move: viewMove, eat: () => viewCat('food'), shop: () => viewCat('shop'), see: () => viewCat('see'), plan: viewPlan };
-  const st = $('#content').scrollTop;
-  $('#content').innerHTML = segControl() + (V[S.tab] || viewOverview)();
-  $('#content').scrollTop = st;
-  (TAB_CATS[S.tab] || []).forEach(refreshList);
+/* Every change asks for a render; the page is rebuilt at most once a frame, however many answers arrive in between.
+   Scroll position and the focused control survive the rebuild. */
+let renderRaf = 0;
+function renderContent() { if (!renderRaf) renderRaf = requestAnimationFrame(renderNow); }
+function renderNow() {
+  cancelAnimationFrame(renderRaf); renderRaf = 0;
+  const V = { search: viewSearch, reach: viewReach, along: viewAlong, stay: () => viewCat('stay'), move: viewMove, eat: () => viewCat('food'), shop: () => viewCat('shop'), see: () => viewCat('see'), plan: viewBook };
+  const c = $('#content'), st = c.scrollTop;
+  keepFocus(c, () => {
+    c.innerHTML = S.trip ? segControl() + (V[S.tab] || viewBook)() : viewHome();
+    renderPill(); renderRail(); renderStory();
+    $('.panel').dataset.home = S.trip ? '0' : '1';
+    c.scrollTop = st;
+    (TAB_CATS[S.tab] || []).forEach(refreshList);
+  });
 }
 
-const fineprint = () => `<details class="fine"><summary>${ico('info', 'xs')} Prices are estimates</summary><p>${DISCLAIMER}</p></details>`;
+const fineprint = () => `<details class="fine"><summary>${ico('info', 'xs')} Prices are estimates · data credits</summary><p>${DISCLAIMER}</p><p>Places: © OpenStreetMap contributors (ODbL). Descriptions: Wikipedia and Wikivoyage (CC BY-SA 4.0). Photos: Wikimedia Commons, each under its own licence (open a photo for its source page).${typeof PACK !== 'undefined' && PACK.has() ? ` Local India data pack built ${esc(PACK.manifest().built)}.` : ''}</p></details>`;
 const skeleton = n => Array.from({ length: n }, () => '<div class="skel-card"><i></i><div><b></b><b></b></div></div>').join('');
-const needTrip = () => `<div class="empty">${ico('compass')}<p><b>Plan a trip first</b></p><p>Enter where you're travelling from and to in the bar above, then hit <b>Plan trip</b>.</p></div>`;
+const needTrip = () => `<div class="empty">${ico('compass')}<p><b>Plan a trip first</b></p><p>Tell the assistant where you are going, or open the trip pill at the top.</p></div>`;
 const spinner = t => `<div class="muted"><span class="spinner"></span>${t}</div>`;
 const sec = (ic, title, extra = '') => `<h3>${ico(ic, 'xs')}${title}${extra}</h3>`;
 const linkBtns = (arr, cls = 'btn sm') => arr.map(([n, u]) => `<a class="${cls}" target="_blank" rel="noopener" href="${esc(u)}">${esc(n)} ${ico('link', 'xs')}</a>`).join('');
@@ -799,66 +1229,24 @@ function guideBlock(title, keys, max) {
   if (!S.guide) return '';
   const k = keys.find(k => S.guide.sections[k]);
   if (!k) return '';
-  return `<details class="box" open><summary>${title}</summary><div class="excerpt">${excerpt(S.guide.sections[k], max)}</div>
+  return `<details class="box"><summary>${title}</summary><div class="excerpt">${excerpt(S.guide.sections[k], max)}</div>
     <div class="small muted">Source: <a href="${esc(S.guide.url)}" target="_blank" rel="noopener">Wikivoyage</a> (CC BY-SA)</div></details>`;
 }
 
-/* ---------- overview ---------- */
-function viewOverview() {
-  if (!S.trip) return welcome();
-  const T = S.trip, rc = S.reach, n = nights();
-  const b = calcBudget();
-  const max = Math.max(...b.rows.map(r => r.hi)) || 1;
-  const fromN = T.from.city || T.from.name, toN = T.to.city || T.to.name;
-  const nav = [['reach', 'plane', 'Travel options', 'Flight, train, bus or cab'], ['along', 'route', 'On the way', 'Fuel, food and ATMs en route'], ['stay', 'bed', 'Find a stay', 'Typical rates and booking links'], ['see', 'pin', 'Explore', 'Sights, food and shopping']];
-  return `
-  <div class="hero">
-    <div class="hero-route"><div><small>From</small><b>${esc(fromN)}</b></div><div class="hero-line">${ico('plane')}</div><div style="text-align:right"><small>To</small><b>${esc(toN)}</b></div></div>
-    <div class="hero-meta">${esc(T.to.label)}<br>${T.start ? esc(dayLabel(1)) + ' · ' : ''}${n} night${n > 1 ? 's' : ''} · ${T.travelers} traveller${T.travelers > 1 ? 's' : ''}</div>
-    <div class="pills">
-      <span class="pill">${ico('nav', 'xs')}${rc ? (rc.road ? fmtKm(rc.road) + ' by road' : 'no road route') : '…'}</span>
-      <span class="pill">${ico('clock', 'xs')}${rc ? (rc.road ? fmtMin(rc.roadTime) + ' drive' : '–') : '…'}</span>
-      <span class="pill">${ico('plane', 'xs')}${rc ? fmtKm(rc.air) + ' by air' : '…'}</span>
-    </div>
-  </div>
-  ${weatherStrip()}
-  ${sec('wallet', 'Rough trip budget')}
-  <div class="box">
-    ${rc ? `<div class="bud">${b.rows.map(r => `<div class="bl">${ico(r.ic)}<div><b>${r.k}</b><div class="small muted">${esc(r.sub || '')}</div></div></div><b>${range(r.lo, r.hi)}</b><div class="bar"><i style="width:${Math.max(4, r.hi / max * 100)}%"></i></div>`).join('')}
-      <div class="tot">Total (all taxes included)</div><div class="tot">${range(b.lo, b.hi)}</div>
-      <div class="small muted">of which taxes, fees, fuel &amp; tolls ≈</div><div class="small muted">${money(b.tax)}</div></div>
-      <p class="small muted" style="margin-top:10px">For ${T.travelers} traveller${T.travelers > 1 ? 's' : ''}, ${['budget', 'comfort', 'premium'][[.6, 1, 2].indexOf(T.tier)] || 'comfort'} style. Change travellers, dates or style in the top bar. Open <b>Get there</b> and <b>Stay</b> for itemised taxes.</p>`
-      : spinner('Working out routes…')}
-  </div>
-  ${sec('compass', 'Where next')}
-  <div class="navgrid">${nav.map(([t, i, l, s]) => `<button class="navcard" data-act="tab" data-tab="${t}">${ico(i)}<b>${l}</b><small>${s}</small></button>`).join('')}</div>
-  ${S.guide ? sec('globe', `About ${esc(toN)}`) + (guideBlock('Understand the destination', ['understand'], 1200) || `<div class="box"><div class="excerpt">${excerpt(S.guide.intro, 900)}</div></div>`) : ''}
-  <details class="fine"><summary>${ico('info', 'xs')} Travel tips</summary><ul style="margin:8px 0 0;padding-left:18px">${S.region.tips.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>
-  ${fineprint()}`;
-}
+/* ---------- the Trip Book and the home screen (see js/brief.js) ---------- */
+const viewBook = () => (typeof Brief !== 'undefined' ? Brief.book() : '');
+const viewHome = () => (typeof Brief !== 'undefined' ? Brief.home() : '');
 
-function welcome() {
-  const feats = [['plane', 'Every way to get there', 'Flight, train, bus and cab compared, with the real route on the map.'], ['bed', 'Stays, any budget', 'Typical nightly rates by kind of stay, with taxes included, plus booking links.'], ['search', 'Live search', 'Search places, tips and the web without leaving the map.'], ['calendar', 'Day-by-day plan', 'Drop spots into an itinerary and see every leg\'s distance and time.']];
-  return `
-  <div class="hero">
-    <h2>Plan the whole trip in one place</h2>
-    <p>Pick where you're going and see the journey, the stays, the food and the sights on one live map, with road distance, travel time and prices that include taxes.</p>
-  </div>
-  <div class="navgrid" style="margin-bottom:6px">${feats.map(([i, t, s]) => `<div class="navcard" style="cursor:default">${ico(i)}<b>${t}</b><small>${s}</small></div>`).join('')}</div>
-  ${sec('compass', 'Try a sample trip')}
-  <div class="chips">${SAMPLE_TRIPS.map(([a, b], i) => `<button class="chip" data-act="sample" data-i="${i}">${esc(a)} → ${esc(b)}</button>`).join('')}</div>
-  <p class="note">Data: OpenStreetMap, OSRM, Wikivoyage, Wikipedia and Open-Meteo. Fares &amp; room prices are planning estimates; booking buttons open the provider's own site for real prices.</p>`;
-}
-
-const WX = c => c === 0 ? '☀️' : c <= 2 ? '🌤️' : c === 3 ? '☁️' : c <= 48 ? '🌫️' : c <= 57 ? '🌦️' : c <= 67 ? '🌧️' : c <= 77 ? '❄️' : c <= 82 ? '🌦️' : '⛈️';
-function weatherStrip() {
-  if (S.weather === null) return `<div class="box">${spinner('Checking forecast…')}</div>`;
-  if (!S.weather) return '';
-  const T = S.trip, s = T.start, e = T.end;
-  let days = S.weather.filter(d => d.date >= s && d.date <= e);
-  let cap = 'Forecast for your dates';
-  if (!days.length) { days = S.weather.slice(0, 7); cap = 'Trip dates are beyond the 16-day forecast – showing the next 7 days'; }
-  return `${sec('sun', 'Weather')}<div class="wx">${days.map(d => `<div>${new Date(d.date + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}<b>${WX(d.code)}</b>${Math.round(d.max)}°/${Math.round(d.min)}°<br>${d.rain ?? 0}% rain</div>`).join('')}</div><div class="small muted" style="margin-top:4px">${cap}</div>`;
+/** The trip summary in the top bar; it opens the trip details form. */
+function renderPill() {
+  const pill = $('#tripPill'); if (!pill) return;
+  const T = S.trip;
+  pill.innerHTML = T
+    ? `<span class="tp-route">${esc(T.from.city || T.from.name)} <i>→</i> ${esc(T.to.city || T.to.name)}</span><span class="tp-meta">${esc(dayLabel(1))} · ${nights()}n · ${T.travelers} · ${tierName(T.tier)}</span>`
+    : `<span class="tp-route">Plan a trip</span>`;
+  pill.setAttribute('aria-label', T ? `Trip details: ${tripTitle(T)}, ${nights()} nights, ${T.travelers} travellers` : 'Plan a trip');
+  $('#btnShare').hidden = $('#btnNew').hidden = !T;
+  if (!T) closeShareMenu();
 }
 
 /* ---------- get there ---------- */
@@ -882,17 +1270,17 @@ function viewReach() {
     cab: [...R.links.cab, ['Google Maps', gmaps('driving')]],
     self: [...R.links.rent, ['Google Maps', gmaps('driving')]],
   };
-  const card = m => `<div class="box mode ${m.id === sel ? 'sel' : ''}" data-act="mode" data-id="${m.id}" title="Click to show this journey on the map"><div class="mi">${ico(m.ico)}</div><div>
+  const card = m => `<div class="box mode ${m.id === sel ? 'sel' : ''}" data-act="mode" data-id="${m.id}" role="button" tabindex="0" aria-pressed="${m.id === sel}" title="Click to show this journey on the map"><div class="mi">${ico(m.ico)}</div><div>
     <div class="row between"><h4>${m.name}</h4><span class="small"><b>${fmtMin(m.time)}</b></span></div>
     <div class="price">${m.per}</div>
     <div class="row" style="margin:5px 0">${m.fastest ? `<span class="tag good">${ico('clock', 'xs')}Fastest</span>` : ''}${m.cheapest ? `<span class="tag good">${ico('wallet', 'xs')}Cheapest</span>` : ''}${m.roundTrip ? '' : `<span class="tag">Group total ${range(m.lo, m.hi)} one-way</span>`}<span class="tag good">all taxes &amp; fees included</span></div>
     <div class="small muted">${m.note}</div>
     ${breakdownHtml(m.breakdown, m.unit)}
     <div class="link-row">${linkBtns(links[m.id] || [])}</div></div></div>`;
-  const apList = (arr, label) => arr.length ? `<div class="small"><b>${label}</b></div>${arr.map(a => `<div class="row between small" style="padding:3px 0"><span>${ico('plane', 'xs')} ${esc(a.name)} ${a.iata ? `<span class="tag">${esc(a.iata)}</span>` : ''}</span><span class="muted">${fmtKm(a.d)} from centre</span></div>`).join('')}` : '';
+  const apList = (arr, label) => arr.length ? `<div class="small"><b>${esc(label)}</b></div>${arr.map(a => `<div class="row between small" style="padding:3px 0"><span>${ico('plane', 'xs')} ${esc(a.name)} ${a.iata ? `<span class="tag">${esc(a.iata)}</span>` : ''}</span><span class="muted">${fmtKm(a.d)} from centre</span></div>`).join('')}` : '';
   return `
   <div class="hero"><div class="hero-route"><div><small>From</small><b>${esc(fromN)}</b></div><div class="hero-line">${ico('plane')}</div><div style="text-align:right"><small>To</small><b>${esc(toN)}</b></div></div>
-    <div class="hero-meta">${fmtKm(rc.air)} straight-line${rc.road ? ` · ${fmtKm(rc.road)} by road (${fmtMin(rc.roadTime)} driving)` : ' · no road connection found'} · ${T.travelers} traveller${T.travelers > 1 ? 's' : ''}${date ? ' · ' + esc(dayLabel(1)) : ''}</div></div>
+    <div class="hero-meta">${fmtKm(rc.air)} straight-line${rc.road ? ` · ${rc.estimated ? '≈ ' : ''}${fmtKm(rc.road)} by road (${fmtMin(rc.roadTime)} driving${rc.estimated ? ', approx.' : ''})` : ' · no road connection found'} · ${T.travelers} traveller${T.travelers > 1 ? 's' : ''}${date ? ' · ' + esc(dayLabel(1)) : ''}</div></div>
   ${rc.loading && !modes.length ? spinner('Comparing options…') : ''}
   ${modes.length ? '<p class="small muted" style="margin:0 0 8px">Tap an option to see its journey on the map.</p>' : ''}
   ${modes.map(card).join('') || (rc.loading ? '' : '<div class="box">For this distance, check the multi-modal planner below.</div>')}
@@ -1006,7 +1394,7 @@ function actionsHtml(p, popup) {
   const web = safeUrl(t.website || t['contact:website']);
   const tel = (t.phone || t['contact:phone'] || '').replace(/[^+\d]/g, '');
   const ib = (href, icon, title) => `<a class="ibtn" target="_blank" rel="noopener" href="${esc(href)}" title="${title}" aria-label="${title}">${ico(icon)}</a>`;
-  const mapBtn = popup ? '' : `<button class="ibtn" data-act="focus" data-key="${p.key}" title="Show on map" aria-label="Show on map">${ico('pin')}</button>`;
+  const mapBtn = popup ? '' : `<button class="ibtn" data-act="focus" data-key="${esc(p.key)}" title="Show on map" aria-label="Show on map">${ico('pin')}</button>`;
   const extras = `${web ? ib(web, 'link', 'Website') : ''}${tel ? `<a class="ibtn" href="tel:${esc(tel)}" title="Call" aria-label="Call">${ico('phone')}</a>` : ''}`;
   if (p.along != null) {   // a stop on the way: offer the route via this place instead of itinerary actions
     const { from, to } = S.trip;
@@ -1017,8 +1405,8 @@ function actionsHtml(p, popup) {
   const dir = `https://www.google.com/maps/dir/?api=1&origin=${S.base.lat},${S.base.lon}&destination=${p.lat},${p.lon}&travelmode=driving`;
   const rev = `https://www.google.com/maps/search/?api=1&query=${q(p.name + ' ' + city)}`;
   const px = `https://www.google.com/travel/search?q=${q(p.name + ' ' + city)}`;
-  return `<button class="btn sm solid" data-act="plan-add" data-key="${p.key}">${ico(inPlan ? 'check' : 'plus', 'xs')}${inPlan ? 'In plan' : 'Add to plan'}</button>${mapBtn}
-    ${p.cat === 'stay' ? `<button class="ibtn" data-act="set-base" data-key="${p.key}" title="Measure distances from here" aria-label="Use as base">${ico('home')}</button>` : ''}
+  return `<button class="btn sm solid" data-act="plan-add" data-key="${esc(p.key)}">${ico(inPlan ? 'check' : 'plus', 'xs')}${inPlan ? 'In plan' : 'Add to plan'}</button>${mapBtn}
+    ${p.cat === 'stay' ? `<button class="ibtn" data-act="set-base" data-key="${esc(p.key)}" title="Measure distances from here" aria-label="Use as base">${ico('home')}</button>` : ''}
     ${ib(dir, 'nav', 'Directions')}
     ${['food', 'shop', 'see'].includes(p.cat) ? ib(rev, 'star', 'Reviews on Google Maps') : p.cat === 'stay' ? ib(px, 'wallet', 'Compare prices on Google Hotels') : ''}${extras}`;
 }
@@ -1026,16 +1414,20 @@ function actionsHtml(p, popup) {
 function cardHtml(p) {
   const pi = placeIcon(p), t = p.tags;
   const addr = p.addr || [t['addr:street'], t['addr:suburb'] || t['addr:city']].filter(Boolean).join(', ');
-  return `<article class="pcard" data-key="${p.key}">
-    <div class="pc-top"><div class="pc-ico" style="--c:${pi.color}">${ico(pi.ic)}</div>
-      <div class="pc-main"><h4>${esc(p.name)}</h4><div class="pc-sub">${esc(pretty(p.sub))}${addr ? ' · ' + esc(addr) : ''}</div></div>${distBlock(p)}</div>
+  const img = httpUrl(p.img);
+  return `<article class="pcard" data-key="${esc(p.key)}">
+    <div class="pc-top"><div class="pc-ico" style="--c:${pi.color}">${img ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ico(pi.ic)}</div>
+      <div class="pc-main"><h4>${esc(p.name)}</h4><div class="pc-sub">${esc(kindLabel(p))}${addr ? ' · ' + esc(addr) : ''}</div></div>${distBlock(p)}</div>
+    ${p.blurb ? `<div class="pc-blurb">${esc(p.blurb)}</div>` : ''}
     ${detailTags(p) ? `<div class="pc-meta">${detailTags(p)}</div>` : ''}
     <div class="pc-actions">${actionsHtml(p, false)}</div></article>`;
 }
 
 function popupHtml(p) {
-  return `<div class="pp"><h4>${esc(p.name)}</h4>
-    <div class="small muted">${esc(pretty(p.sub))} · ${p.along != null ? `${fmtKm(p.along)} from start · ${fmtKm(p.off)} off route` : `${p.approx ? '≈ ' : ''}${fmtKm(p.dist)} · ${p.approx ? '≈ ' : ''}${fmtMin(p.dur)} by car`}</div>
+  const img = httpUrl(p.img), page = httpUrl(p.imgPage) || img, url = httpUrl(p.url);
+  return `<div class="pp">${img ? `<a href="${esc(page)}" target="_blank" rel="noopener" title="Photo: ${esc(p.imgCredit || 'Wikimedia')}"><img class="ppimg" src="${esc(img)}" alt="${esc(p.name)}" referrerpolicy="no-referrer"></a>` : ''}<h4>${esc(p.name)}</h4>
+    <div class="small muted">${esc(kindLabel(p))} · ${p.along != null ? `${fmtKm(p.along)} from start · ${fmtKm(p.off)} off route` : `${p.approx ? '≈ ' : ''}${fmtKm(p.dist)} · ${p.approx ? '≈ ' : ''}${fmtMin(p.dur)} by car`}</div>
+    ${p.blurb ? `<p class="small" style="margin:6px 0 0">${esc(p.blurb)}${url ? ` <a href="${esc(url)}" target="_blank" rel="noopener">Read more</a>` : ''}</p>` : ''}
     <div class="pc-meta">${detailTags(p)}</div><div class="pc-actions">${actionsHtml(p, true)}</div></div>`;
 }
 
@@ -1079,18 +1471,37 @@ async function runSearch(term) {
   X.loading = true; X.done = false; renderContent();
   const to = S.trip.to, city = to.city || to.name;
   const safe = f => { try { return Promise.resolve(f()); } catch (e) { return Promise.reject(e); } };
-  const phrase = topicFor(term)?.nom || term;   // "petrol pump" -> "petrol station", which OSM understands
+  const topic = topicFor(term), phrase = topic?.nom || term;   // "petrol pump" -> "petrol station", which OSM understands
+  // a topic the local pack holds (fuel, ATMs, pharmacies …) is answered from it around the base; else the live search
+  const near = async () => {
+    const pk = topic && PACK_TOPIC[topic.id], at = S.base || to;
+    if (!pk || !(await packOk()) || !inPack(at)) return null;
+    for (const km of [5, 15]) {
+      try {
+        const els = await PACK.places(pk.cat, at.lat, at.lon, km, x => pk.test(x.t || {}));
+        if (els.length >= 5 || (km === 15 && els.length)) return { pack: packBest(els, 200) };
+      } catch { return null; }
+    }
+    return null;
+  };
   const [pl, voy, wp] = await Promise.allSettled([
-    safe(() => API.searchPlaces(phrase, to.lat, to.lon, 40)),
+    safe(() => near().then(r => r || API.searchPlaces(phrase, to.lat, to.lon, 40))),
     safe(() => API.wikiSearch('wikivoyage', `${term} ${city}`, 5)),
     safe(() => API.wikiSearch('wikipedia', `${term} ${city}`, 4)),
   ]);
   if (seq !== X.seq) return;
   const seen = new Set();
   // keep results near the destination only (the widened search can return matches from across the world)
-  X.places = pl.status === 'fulfilled'
-    ? pl.value.rows.map(searchRow).filter(p => p && hav(to, p) <= 120 && !seen.has(p.key) && seen.add(p.key)).sort((a, b) => a.air - b.air) : [];
-  X.wide = pl.status === 'fulfilled' && pl.value.wide && X.places.some(p => hav(to, p) > 40);
+  const fromPack = e => {
+    const t = e.tags || {}, k = ['amenity', 'tourism', 'historic', 'shop', 'leisure'].find(x => t[x]);
+    const p = normalize(guessCat({ category: k, type: t[k] }), e);
+    if (p) p.key = `srch:${e.id}`;   // found again through S.places.srch (Add to plan, Show on map)
+    return p;
+  };
+  X.places = pl.status !== 'fulfilled' ? []
+    : pl.value.pack ? pl.value.pack.map(fromPack).filter(p => p && !seen.has(p.key) && seen.add(p.key)).sort((a, b) => a.air - b.air).slice(0, 40)
+    : pl.value.rows.map(searchRow).filter(p => p && hav(to, p) <= 120 && !seen.has(p.key) && seen.add(p.key)).sort((a, b) => a.air - b.air);
+  X.wide = pl.status === 'fulfilled' && !!pl.value.wide && X.places.some(p => hav(to, p) > 40);
   X.errP = pl.status === 'rejected';
   X.voy = voy.status === 'fulfilled' ? voy.value : [];
   X.wp = wp.status === 'fulfilled' ? wp.value : [];
@@ -1147,6 +1558,27 @@ function onGSearch(v, immediate) {
 /* ---------- search along the journey ---------- */
 const ALONG_KM = 3;   // how far off the road we look (Overpass); the backup source uses overlapping boxes
 
+/* Search topics the local India pack can answer (js/pack.js): which category holds them, and the tag test that picks
+   them out. Services (fuel, ATMs, hospitals …) are the pack's `svc` category; food, stays and sights its own ones. */
+const isV = (v, re) => typeof v === 'string' && re.test(v);
+const PACK_TOPIC = {
+  fuel: { cat: 'svc', test: t => t.amenity === 'fuel' },
+  atm: { cat: 'svc', test: t => isV(t.amenity, /^(atm|bank)$/) },
+  medical: { cat: 'svc', test: t => isV(t.amenity, /^(hospital|clinic)$/) },
+  pharmacy: { cat: 'svc', test: t => t.amenity === 'pharmacy' },
+  ev: { cat: 'svc', test: t => t.amenity === 'charging_station' },
+  toilet: { cat: 'svc', test: t => t.amenity === 'toilets' },
+  repair: { cat: 'svc', test: t => isV(t.shop, /^(car_repair|tyres)$/) },
+  food: { cat: 'food', test: t => isV(t.amenity, /^(restaurant|fast_food|food_court)$/) },
+  cafe: { cat: 'food', test: t => t.amenity === 'cafe' },
+  hotel: { cat: 'stay', test: t => isV(t.tourism, /^(hotel|motel|guest_house|hostel)$/) },
+  sight: { cat: 'see', test: () => true },
+};
+/** Pack places come with how well known they are: keep the best few hundred, so a long route stays quick to list. */
+const packBest = (els, n) => els.slice().sort((a, b) => (b.score || 0) - (a.score || 0)).slice(0, n);
+const packOk = async () => typeof PACK !== 'undefined' && await PACK.ready().catch(() => false);
+const inPack = p => p.cc === 'IN' || PACK.covers(p.lat, p.lon);
+
 /** Cumulative km along the route geometry, scaled so the total matches the routed distance. */
 function routeIndex() {
   const R = S.reach; if (!R?.coords?.length) return null;
@@ -1198,7 +1630,9 @@ function alongPlace(e) {
 async function runAlong({ topic = '', q: text = '' }) {
   const X = S.along, seq = ++X.seq;
   if (!S.trip || !S.reach?.coords?.length) { renderContent(); return; }
-  Object.assign(X, { topic, q: text, loading: true, places: [], note: '', done: false, limit: 30, progress: 'Starting…' });
+  Object.assign(X, { topic, q: text, loading: true, places: [], note: '', done: false, failed: false, limit: 30, progress: 'Starting…' });
+  // a busy map server can hang for minutes: every live request gets a deadline
+  const within = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms))]);
   S.places.route = X.places;
   renderContent(); refreshMarkers();
   const T = SEARCH_TOPICS.find(t => t.id === topic);
@@ -1213,10 +1647,23 @@ async function runAlong({ topic = '', q: text = '' }) {
   };
   const paint = () => { if (S.tab === 'along' && seq === X.seq) { renderContent(); refreshMarkers(); } };
   let done = false;
-  if (T?.ql) {
+  const pk = PACK_TOPIC[topic];
+  if (pk && await packOk() && inPack(S.trip.from) && inPack(S.trip.to)) {
+    // the local pack first: no network, and the whole route at once (it throws when it lacks the category)
+    try {
+      X.progress = 'Searching the local map data along the route…'; paint();
+      const step = Math.max(1, S.reach.road / 200), pts = routeSamples(step);
+      const els = (await PACK.aroundRoute(pk.cat, pts, ALONG_KM + step / 2)).filter(e => pk.test(e.tags || {}));
+      if (seq !== X.seq) return;
+      add(packBest(els, pk.cat === 'svc' ? 800 : 400));
+      done = true;
+    } catch { /* not in the local pack: the live sources below */ }
+  }
+  if (seq !== X.seq) return;
+  if (T?.ql && !done) {
     try {
       X.progress = 'Searching the whole route…'; paint();
-      add(await API.alongOverpass(T.ql, simplifyRoute(40), ALONG_KM * 1000));
+      add(await within(API.alongOverpass(T.ql, simplifyRoute(40), ALONG_KM * 1000), 25000));
       done = true;
     } catch { /* fall back to the backup source below */ }
   }
@@ -1225,11 +1672,14 @@ async function runAlong({ topic = '', q: text = '' }) {
     X.note = 'The main map-data server is busy, so I searched in steps along the route with a backup source. Coverage can be thinner.';
     const step = Math.max(25, Math.min(60, S.reach.road / 9)), pts = routeSamples(step), half = step / 2 + 3;
     const term = T?.nom || text;
+    let ok = 0, miss = 0;
     for (let i = 0; i < pts.length; i++) {
       X.progress = `Searching along the route… ${i + 1} of ${pts.length}`; paint();
-      try { add(await API.nominatimBox(term, pts[i][0], pts[i][1], half)); } catch { /* skip this stretch */ }
+      try { add(await within(API.nominatimBox(term, pts[i][0], pts[i][1], half), 15000)); ok++; } catch { miss++; /* skip this stretch */ }
       if (seq !== X.seq) return;
+      if (!ok && miss >= 2) break;   // the backup is down too: say so rather than keep trying stretch after stretch
     }
+    if (!ok) { X.failed = true; X.note = ''; }
   }
   S.places.route = X.places;
   X.loading = false; X.done = true; X.progress = '';
@@ -1250,6 +1700,7 @@ function viewAlong() {
   if (!label) return h + `<p class="note">Pick a topic or type something. Results are listed in driving order, with how far each is from ${esc(fromN)} and how far it sits off the road. Data: OpenStreetMap.</p>`;
   if (X.loading) h += `<div class="box">${spinner(esc(X.progress || 'Searching…'))}${X.places.length ? ` <span class="small muted">${X.places.length} found so far</span>` : ''}</div>`;
   if (X.note) h += `<p class="note">${esc(X.note)}</p>`;
+  if (X.done && X.failed && !X.places.length) return h + `<div class="box"><div class="err">Couldn't reach the map service.</div><button class="btn sm" data-act="along-retry">${ico('refresh', 'xs')} Try again</button></div>`;
   if (X.done && !X.places.length) h += `<div class="box muted">Nothing found for “${esc(label)}” within a few km of the route. Try another topic or a simpler word.</div>`;
   if (X.places.length) {
     h += sec('route', `${esc(label)} on the way`, `<em>${X.places.length}</em>`) + `<div class="small muted" style="margin:-2px 0 8px">In driving order from ${esc(fromN)}. Tap a pin or card for details.</div>`;
@@ -1286,40 +1737,6 @@ function viewMove() {
   ${fineprint()}`;
 }
 
-/* ---------- itinerary ---------- */
-function viewPlan() {
-  if (!S.trip) return needTrip();
-  const P = S.plan;
-  let html = `<div class="small muted" style="margin-bottom:6px">Add spots from any tab with <b>Add to plan</b>. New stops go to the highlighted day.</div>
-    <div class="chips">${Array.from({ length: P.days }, (_, i) => i + 1).map(d => `<button class="chip ${P.active === d ? 'on' : ''}" data-act="plan-day" data-day="${d}">Day ${d}</button>`).join('')}
-    <button class="chip" data-act="plan-addday" title="Add a day">${ico('plus', 'xs')}</button>${P.days > 1 ? `<button class="chip" data-act="plan-rmday" title="Remove last day">${ico('x', 'xs')}</button>` : ''}</div>`;
-  for (let d = 1; d <= P.days; d++) {
-    const items = P.items.filter(i => i.day === d), color = DAY_COLORS[(d - 1) % DAY_COLORS.length], r = S.routes[d];
-    const total = r && !r.pending ? `${fmtKm(r.dist)} · ${fmtMin(r.dur)} driving` : items.length ? 'calculating…' : '';
-    html += `<div class="day"><div class="day-h"><div><span class="dot" style="background:${color}"></span><b>Day ${d}</b> <span class="muted small">${esc(dayLabel(d))}</span><div class="small muted">${total}</div></div>
-      <div class="row">${items.length > 1 ? `<button class="btn sm" data-act="plan-opt" data-day="${d}">${ico('wand', 'xs')}Optimise</button>` : ''}${items.length ? `<a class="btn sm" target="_blank" rel="noopener" href="${gmapsRoute(items)}">${ico('nav', 'xs')}Google Maps</a>` : ''}</div></div>`;
-    if (!items.length) html += `<div class="stop muted">${P.active === d ? 'Nothing yet – add spots from the other tabs.' : 'Empty'}</div>`;
-    else {
-      html += `<div class="small muted">${ico('home', 'xs')} Start: ${esc(S.base.name)}</div>`;
-      items.forEach((it, i) => {
-        const leg = r?.legs?.[i];
-        html += `<div class="leg">${leg ? `${ico('car', 'xs')} ${fmtKm(leg.dist)} · ${fmtMin(leg.dur)}${r.fail ? ' (est.)' : ''}` : '…'}</div>
-          <div class="stop" data-key="${it.key}"><div class="n" style="background:${color}">${i + 1}</div>
-          <div class="t"><b>${esc(it.place.name)}</b><div class="small muted">${esc(pretty(it.place.sub))}</div></div>
-          <button class="ib" title="Show on map" data-act="focus" data-key="${it.key}">${ico('pin', 'xs')}</button>
-          <button class="ib" title="Move up" data-act="plan-up" data-key="${it.key}" ${i === 0 ? 'disabled' : ''}>${ico('up', 'xs')}</button>
-          <button class="ib" title="Move down" data-act="plan-down" data-key="${it.key}" ${i === items.length - 1 ? 'disabled' : ''}>${ico('down', 'xs')}</button>
-          <button class="ib" title="Remove" data-act="plan-remove" data-key="${it.key}">${ico('x', 'xs')}</button></div>`;
-      });
-      const back = r?.legs?.[items.length];
-      html += `<div class="leg">${back ? `${ico('car', 'xs')} ${fmtKm(back.dist)} · ${fmtMin(back.dur)}` : '…'}</div><div class="small muted">${ico('home', 'xs')} Back to ${esc(S.base.name)}</div>`;
-    }
-    html += '</div>';
-  }
-  html += `<div class="row no-print"><button class="btn solid" data-act="plan-copy">${ico('copy', 'xs')}Copy itinerary</button><button class="btn" data-act="plan-print">${ico('printer', 'xs')}Print</button>${P.items.length ? `<button class="btn" data-act="plan-clear">${ico('trash', 'xs')}Clear all</button>` : ''}</div>`;
-  return html;
-}
-
 const gmapsRoute = items => 'https://www.google.com/maps/dir/' + [S.base, ...items.map(i => i.place), S.base].map(p => `${p.lat},${p.lon}`).join('/');
 
 async function ensureRoute(day) {
@@ -1332,17 +1749,38 @@ async function ensureRoute(day) {
   const token = S.token;
   let res;
   try { res = { sig, ...(await API.osrmRoute(pts, true)) }; }
-  catch {
-    const legs = pts.slice(1).map((p, i) => { const dist = hav(pts[i], p) * 1.35; return { dist, dur: dist / 28 * 60 }; });
-    res = { sig, fail: true, legs, coords: pts.map(p => [p.lat, p.lon]), dist: legs.reduce((s, l) => s + l.dist, 0), dur: legs.reduce((s, l) => s + l.dur, 0) };
+  catch (e) {
+    if (noRoadErr(e)) res = { sig, ...(await legByLeg(pts)) };   // a stop across the water: route the legs one by one
+    else {
+      const legs = pts.slice(1).map((p, i) => { const dist = hav(pts[i], p) * 1.35; return { dist, dur: dist / 28 * 60 }; });
+      res = { sig, fail: true, legs, coords: pts.map(p => [p.lat, p.lon]), dist: legs.reduce((s, l) => s + l.dist, 0), dur: legs.reduce((s, l) => s + l.dur, 0) };
+    }
   }
   if (token !== S.token || S.routes[day]?.sig !== sig) return;
   S.routes[day] = res;
   drawPlan();
   if (S.tab === 'plan') renderContent();
 }
+/** A day the router cannot drive as a whole (a stop on an island): each leg on its own. A leg with no road is marked
+    noRoad (a ferry or a flight, timed roughly) and never given a road estimate; a leg the service failed on is estimated. */
+async function legByLeg(pts) {
+  const legs = [], coords = [];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    try {
+      const r = await API.osrmRoute([a, b], true);
+      legs.push({ dist: r.dist, dur: r.dur }); coords.push(...r.coords);
+    } catch (e) {
+      const sea = noRoadErr(e), air = hav(a, b), dist = sea ? air : air * 1.35;
+      legs.push(sea ? { dist, dur: dist / 20 * 60 + 30, noRoad: true } : { dist, dur: dist / 28 * 60 });
+      coords.push([a.lat, a.lon], [b.lat, b.lon]);
+    }
+  }
+  return { legs, coords, noRoad: legs.some(l => l.noRoad), dist: legs.reduce((s, l) => s + l.dist, 0), dur: legs.reduce((s, l) => s + l.dur, 0) };
+}
 function replan() {
-  drawPlan(); save();
+  syncDays(false);
+  drawPlan(); save(); ensureImages();
   for (let d = 1; d <= S.plan.days; d++) ensureRoute(d);
   if (S.tab === 'plan') renderContent();
   renderListsIfVisible();
@@ -1356,36 +1794,258 @@ function planText() {
     const items = P.items.filter(i => i.day === d), r = S.routes[d];
     t += `\nDay ${d} – ${dayLabel(d)}\n`;
     if (!items.length) t += '  (free day)\n';
-    items.forEach((it, i) => { const l = r?.legs?.[i]; t += `  ${i + 1}. ${it.place.name} (${pretty(it.place.sub)})${l ? ` – ${fmtKm(l.dist)}, ${fmtMin(l.dur)} from previous` : ''}\n`; });
+    items.forEach((it, i) => { const l = r?.legs?.[i]; t += `  ${i + 1}. ${it.place.name} (${kindLabel(it.place)})${l ? ` – ${fmtKm(l.dist)}, ${l.dist < 1.2 ? fmtMin(Math.max(1, l.dist / 4.5 * 60)) + ' walk' : fmtMin(l.dur)} from previous` : ''}\n`; });
   }
   return t;
 }
 
 /* ============================== persistence ============================== */
+/* tpvm.v1     the trip on screen, in full (photos, descriptions), so a reload is exact
+   tpvm.trips  up to 12 saved trips: { id, title, start, end, days, stops, savedAt, data } where data is the compact
+               payload of a share link plus descriptions (js/share.js). The trip on screen keeps its own slot.
+   tpvm.link   the last #t= link this tab wrote, so a reload of our own link is not mistaken for someone else's */
+const CUR_KEY = 'tpvm.v1', TRIPS_KEY = 'tpvm.trips', LINK_KEY = 'tpvm.link', MAX_TRIPS = 12;
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const tripTitle = T => `${T.from.city || T.from.name} → ${T.to.city || T.to.name}`;
+/** localStorage.setItem that survives a full store: drop the API cache (wf.c.*) and try once more. */
+function store(key, value) {
+  try { localStorage.setItem(key, value); return true; } catch { /* full or blocked: make room below */ }
+  try { Object.keys(localStorage).filter(k => k.startsWith('wf.c.')).forEach(k => localStorage.removeItem(k)); localStorage.setItem(key, value); return true; } catch { return false; }
+}
+let saveWarned = false;
+const saveFailed = ok => { if (ok) saveWarned = false; else if (!saveWarned) { saveWarned = true; toast('Could not save: the browser storage is full or blocked'); } };
+const shareState = () => ({ trip: S.trip, plan: S.plan, base: S.base, mode: S.mode, stayPick: S.stayPick, ctx: S.bookCtx });
 function save() {
+  if (!S.trip) return;
+  S.tripId ||= newId();
+  saveFailed(store(CUR_KEY, JSON.stringify({ id: S.tripId, trip: S.trip, base: S.base, plan: S.plan, tab: S.tab === 'search' ? S.search.prev : S.tab, ctx: S.bookCtx, mode: S.mode, stay: S.stayPick, page: S.story.step })));
+  queueSync();
+}
+
+/* ---------- saved trips ---------- */
+function readTrips() {
+  try { const a = JSON.parse(localStorage.getItem(TRIPS_KEY) || '[]'); return Array.isArray(a) ? a.filter(x => x && typeof x.id === 'string' && x.data && typeof x.title === 'string') : []; } catch { return []; }
+}
+const writeTrips = list => saveFailed(store(TRIPS_KEY, JSON.stringify(list.slice(0, MAX_TRIPS))));
+/** Put the trip on screen into its slot, newest first; the oldest trip beyond 12 drops off. */
+function upsertTrip() {
+  if (!S.trip || typeof TPVMShare === 'undefined') return;
+  S.tripId ||= newId();
+  const T = S.trip, list = readTrips().filter(x => x.id !== S.tripId);
+  list.unshift({ id: S.tripId, title: tripTitle(T), start: T.start, end: T.end, days: S.plan.days, stops: S.plan.items.length, savedAt: Date.now(), data: TPVMShare.pack(shareState(), true) });
+  writeTrips(list);
+}
+/** The address bar always holds a link to the trip on screen (#t=…), kept up to date a moment after each change. */
+let syncTimer;
+function queueSync() { clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 700); }
+async function syncNow() {
+  clearTimeout(syncTimer);
+  if (!S.trip) { if (location.hash.startsWith('#t=')) try { history.replaceState(null, '', location.pathname + location.search); } catch { /* ignore */ } return; }
+  upsertTrip();
+  if (typeof TPVMShare === 'undefined') return;
   try {
-    localStorage.setItem('tpvm.v1', JSON.stringify({ trip: S.trip, base: S.base, plan: S.plan, tab: S.tab === 'search' ? S.search.prev : S.tab }));
-  } catch { /* storage unavailable */ }
+    const h = '#t=' + await TPVMShare.encode(TPVMShare.pack(shareState()));
+    if (!S.trip || location.hash === h) return;
+    history.replaceState(null, '', h);
+    store(LINK_KEY, h);
+  } catch { /* the link stays as it was */ }
+}
+/** A saved or shared trip, already checked by TPVMShare.unpack, opened on screen. */
+function openTrip(d, id) {
+  if (S.trip) upsertTrip();   // the trip on screen keeps its slot
+  S.token++;   // loads still running for the trip on screen stop writing
+  S.trip = d.trip; S.plan = d.plan; S.stayPick = d.stayPick; S.base = d.base;
+  S.bookCtx = { days: d.plan.days, nights: 0, missing: [], sparse: false, interests: d.ctx.interests, pace: d.ctx.pace };
+  S.tripId = id || newId();
+  const moved = freshenDates();
+  fillForm();
+  S.bookCtx.nights = nights();
+  S.story.step = 'all'; S.tab = 'plan';
+  activateTrip(true);
+  S.mode = d.mode;   // activateTrip clears it
+  save(); closeTripPop(); closeShareMenu();
+  renderContent(); refreshMarkers();
+  window.TPVMAssistant?.onTripChanged?.();   // the assistant's sheet belonged to the trip that was on screen
+  return moved;
+}
+function openSaved(id) {
+  const e = readTrips().find(x => x.id === id);
+  const d = e && typeof TPVMShare !== 'undefined' ? TPVMShare.unpack(e.data) : null;
+  if (!d) { toast('That saved trip could not be read'); return; }
+  if (id === S.tripId) { closeTripPop(true); return; }
+  const moved = openTrip(d, id);
+  toast(moved ? `Opened ${e.title}. Its dates had passed, so it now starts ${dayLabel(1)}` : `Opened ${e.title}`);
+}
+function deleteSaved(id) {
+  if (id === S.tripId) return;   // the trip on screen is not offered for deletion
+  const list = readTrips(), i = list.findIndex(x => x.id === id); if (i < 0) return;
+  const [gone] = list.splice(i, 1);
+  writeTrips(list); renderContent(); renderTripList();
+  toast(`Deleted ${gone.title}`, { action: 'Undo', onAction: () => { const l = readTrips(); l.splice(Math.min(i, l.length), 0, gone); writeTrips(l); renderContent(); renderTripList(); } });
+}
+const fmtDates = (a, b) => {
+  const f = (d, o) => new Date(d + 'T00:00:00').toLocaleDateString(undefined, o);
+  if (!a) return '';
+  return b && b !== a ? `${f(a, { day: 'numeric', month: 'short' })} – ${f(b, { day: 'numeric', month: 'short', year: 'numeric' })}` : f(a, { day: 'numeric', month: 'short', year: 'numeric' });
+};
+/** The saved trips as cards (start page and trip popover). `here`: the trip on screen is marked, not deletable. */
+function tripCards(here) {
+  const list = readTrips();
+  if (!list.length) return '';
+  return `<ul class="trips">${list.map(t => {
+    const cur = here && t.id === S.tripId;
+    return `<li class="trip-card ${cur ? 'cur' : ''}"><button type="button" class="tc-open" data-act="trip-open" data-id="${esc(t.id)}" ${cur ? 'aria-current="true"' : ''}>
+      <b>${esc(t.title)}</b><small>${esc(fmtDates(t.start, t.end))}${Number.isFinite(t.days) ? ` · ${t.days} day${t.days === 1 ? '' : 's'}` : ''}${Number.isFinite(t.stops) ? ` · ${t.stops} place${t.stops === 1 ? '' : 's'}` : ''}${cur ? ' · open now' : ''}</small></button>
+      ${cur ? '' : `<button type="button" class="ibt" data-act="trip-del" data-id="${esc(t.id)}" title="Delete this saved trip" aria-label="Delete ${esc(t.title)}">${ico('trash', 'xs')}</button>`}</li>`;
+  }).join('')}</ul>`;
+}
+function renderTripList() {
+  const el = $('#tripList'); if (!el) return;
+  const cards = tripCards(true);
+  keepFocus(el, () => { el.innerHTML = cards ? `<h6>Your trips</h6>${cards}` : ''; });
+}
+
+/* ---------- share and export ---------- */
+async function copyText(text, ok) {
+  try { await navigator.clipboard.writeText(text); toast(ok); } catch { toast('Copy blocked by the browser'); }
+}
+/** The trip as plain data for the calendar, GPX and KML files. */
+function exportDoc() {
+  const T = S.trip, num = stopNumbers();
+  return {
+    id: S.tripId || 'trip', title: tripTitle(T), start: T.start, end: T.end,
+    base: S.base ? { name: S.base.custom ? S.base.name : `${T.to.city || T.to.name} (base)`, lat: S.base.lat, lon: S.base.lon } : null,
+    days: Array.from({ length: S.plan.days }, (_, k) => {
+      const d = k + 1, r = S.routes[d], ok = r && !r.pending, items = S.plan.items.filter(i => i.day === d);
+      // the same clock times the day page shows (a late start on the arrival day, lunch, opening hours)
+      let sc = null;
+      try { sc = typeof Brief !== 'undefined' && Brief.daySchedule ? Brief.daySchedule(d) : null; } catch { /* plain times below */ }
+      return {
+        n: d, date: addDaysIso(T.start, k), title: typeof Brief !== 'undefined' ? Brief.dayTitle(d) : '', line: ok && !r.fail && r.coords?.length > 1 ? r.coords : null,
+        start: sc ? sc.startMin : null,
+        stops: items.map((it, i) => {
+          const s = sc?.rows[i], at = s ? s.arrive + s.wait : null;
+          return { name: `${num[it.key]}. ${it.place.name}`.replace(/^undefined\. /, ''), lat: it.place.lat, lon: it.place.lon, kind: kindLabel(it.place),
+            desc: [it.place.blurb, s?.warn].filter(Boolean).join('\n'), dwell: s ? s.depart - at : (it.dwell ?? it.place.dwell), at: at ?? it.at ?? it.place.at, legMin: ok ? r.legs?.[i]?.dur : null };
+        }),
+      };
+    }),
+  };
+}
+function exportFile(kind) {
+  if (!S.trip || typeof TPVMShare === 'undefined') return;
+  const doc = exportDoc(), name = `${TPVMShare.slug(doc.title)}-${S.trip.start || 'trip'}`;
+  if (kind === 'ics') TPVMShare.download(name + '.ics', 'text/calendar;charset=utf-8', TPVMShare.ics(doc));
+  else if (kind === 'gpx') TPVMShare.download(name + '.gpx', 'application/gpx+xml', TPVMShare.gpx(doc));
+  else if (kind === 'kml') TPVMShare.download(name + '.kml', 'application/vnd.google-earth.kml+xml', TPVMShare.kml(doc));
+  toast(`Saved ${name}.${kind}`);
+}
+/** Build the print-only copy of the whole trip (js/brief.js writes it). Runs before every print, Ctrl+P included. */
+function buildPrint() {
+  const el = $('#printView'), on = !!S.trip && typeof Brief !== 'undefined';
+  el.innerHTML = on ? Brief.printHtml() : '';
+  document.body.classList.toggle('print-trip', on);
+}
+function printTrip() { buildPrint(); setTimeout(() => window.print(), 50); }
+async function shareAction(kind) {
+  closeShareMenu(true);
+  if (!S.trip) return;
+  if (kind === 'share' || kind === 'link') {
+    await syncNow();
+    const url = location.href;
+    if (kind === 'share' && navigator.share) {
+      try { await navigator.share({ title: `${tripTitle(S.trip)} · TPVM`, text: `Trip plan: ${tripTitle(S.trip)}, ${fmtDates(S.trip.start, S.trip.end)}`, url }); return; }
+      catch (e) { if (e?.name === 'AbortError') return; }   // anything else: copy the link instead
+    }
+    copyText(url, 'Link copied: it opens this trip for anyone');
+  } else if (kind === 'text') copyText(planText(), 'Trip copied as text');
+  else if (kind === 'print') printTrip();
+  else exportFile(kind);
+}
+let shareReturn = null;
+function openShareMenu() {
+  const m = $('#shareMenu'); if (!S.trip) return;
+  m.querySelector('[data-share="share"]').hidden = !navigator.share;
+  m.hidden = false; $('#btnShare').setAttribute('aria-expanded', 'true');
+  shareReturn = document.activeElement;
+  m.querySelector('button:not([hidden])')?.focus();
+  syncNow();   // the link is fresh before anything is shared
+}
+function closeShareMenu(restore) {
+  const m = $('#shareMenu'); if (!m || m.hidden) return;
+  m.hidden = true; $('#btnShare').setAttribute('aria-expanded', 'false');
+  if (restore) (shareReturn && document.contains(shareReturn) ? shareReturn : $('#btnShare')).focus?.();
+}
+
+/* ---------- undo ---------- */
+/** Make a change and offer to take it back for 8 seconds. Everything a change can touch is restored together: the trip
+    (style, travellers, dates), the chosen way of travelling, the chosen stay, the base, the pace and interests, and the plan. */
+const snapCopy = x => (x == null ? x : JSON.parse(JSON.stringify(x)));
+/** The state an Undo puts back. A change that finishes later (an assistant re-plan) takes this first and passes it to undoable. */
+const undoSnapshot = () => ({ plan: snapCopy(S.plan), trip: snapCopy(S.trip), mode: S.mode, stayPick: snapCopy(S.stayPick), base: snapCopy(S.base), ctx: snapCopy(S.bookCtx), id: S.tripId });
+function undoable(label, change, before) {
+  const snap = before && before.trip ? before : undoSnapshot();
+  change();
+  toast(label, { action: 'Undo', onAction: () => {
+    if (!S.trip || S.tripId !== snap.id || !snap.trip) return;   // a different trip is open now
+    const baseMoved = !S.base || !snap.base || S.base.lat !== snap.base.lat || S.base.lon !== snap.base.lon;
+    S.plan = snap.plan; S.trip = snap.trip; S.mode = snap.mode; S.stayPick = snap.stayPick; S.bookCtx = snap.ctx; S.routes = {};
+    if (snap.base) S.base = snap.base;
+    S.region = regionFor(S.trip); fillForm(); jSig = '';
+    if (baseMoved) {   // every distance is measured from the base again
+      Object.values(S.places).forEach(list => (list || []).forEach(seedDist));
+      Object.keys(S.places).forEach(c => S.places[c]?.length && enrich(c));
+    }
+    replan(); renderPill(); refreshMarkers();
+    if (S.story.step.startsWith('day:') && +S.story.step.slice(4) > S.plan.days) storyGo('all');
+    toast('Undone');
+  } });
+}
+/** Move a stop to the end of another day. */
+function moveToDay(key, day) {
+  const a = S.plan.items, i = a.findIndex(x => x.key === key); if (i < 0 || day < 1 || day > S.plan.days) return;
+  const [it] = a.splice(i, 1); it.day = day; a.push(it);
+  replan();
+}
+/** Remove a whole day: its stops go with it, later days move up one, and the trip ends a day earlier. */
+function removeDay(d) {
+  const P = S.plan; if (P.days <= 2) return;
+  P.items = P.items.filter(i => i.day !== d); P.items.forEach(i => { if (i.day > d) i.day--; });
+  P.days--; S.routes = {};
+  S.trip.end = addDaysIso(S.trip.start, P.days - 1); $('#endDate').value = S.trip.end;
+  replan(); renderPill();
+  if (S.story.step.startsWith('day:')) storyGo('day:' + Math.min(d, P.days));
 }
 
 /* ============================== events ============================== */
 const ACT = {
   tab: el => setTab(resolveTab(el.dataset.tab)),
-  sample: el => {
-    const [a, b] = SAMPLE_TRIPS[+el.dataset.i];
-    $('#fromInput').value = a; $('#toInput').value = b;
-    $('#fromInput')._place = $('#toInput')._place = null;
-    startTrip();
-  },
-  mode: el => { S.mode = el.dataset.id; jSig = ''; renderContent(); refreshMarkers(); fitJourney(); },
+  addstop: el => { S.plan.active = +el.dataset.day; save(); setTab('see'); toast(`Tap Add to plan on a place and it goes to Day ${S.plan.active}`); },
+  'story-go': el => storyGo(el.dataset.step),
+  'story-play': () => storyPlay(),
+  mode: el => { S.mode = el.dataset.id; jSig = ''; renderContent(); refreshMarkers(); fitJourney(); save(); },
+  'trip-open': el => openSaved(el.dataset.id),
+  'trip-del': el => deleteSaved(el.dataset.id),
   qsearch: el => { $('#gsearch').value = el.dataset.q; onGSearch(el.dataset.q, true); },
   'along-topic': el => runAlong({ topic: el.dataset.id }),
   'along-more': () => { S.along.limit += 30; renderContent(); },
+  'along-retry': () => runAlong({ topic: S.along.topic, q: S.along.q }),
   'along-from-search': () => {
     const t = topicFor(S.search.q);
     setTab('along'); runAlong(t ? { topic: t.id } : { q: S.search.q });
   },
   focus: el => focusPlace(el.dataset.key),
+  // the stations and bus stops on the Getting there page: fit them all, or fly to one
+  'zoom-pins': () => {
+    // stations and stops in town; an airport 80 km away would zoom the map out until nothing could be read
+    const pts = (typeof Brief !== 'undefined' ? Brief.pins('getting') : []).filter(p => p.km <= 25).map(p => [p.lat, p.lon]);
+    if (pts.length) { if (S.base) pts.push([S.base.lat, S.base.lon]); fitPts(pts, { pad: { top: bannerGap(), bottom: 70, left: 70, right: 70 }, maxZoom: 14.5 }); }
+  },
+  'focus-transit': el => {
+    const p = (Brief.pins('getting') || []).find(x => x.key === el.dataset.key); if (!p) return;
+    map.flyTo({ center: [p.lon, p.lat], zoom: Math.max(map.getZoom(), 14.5), duration: reduceMotion() ? 0 : 800 });
+    showPopup(p.lon, p.lat, p.popup);
+  },
   layer: el => {
     const cat = el.dataset.cat;
     if (S.layers.has(cat)) S.layers.delete(cat); else { S.layers.add(cat); S.trip && loadCat(cat); }
@@ -1398,37 +2058,91 @@ const ACT = {
   'reset-base': () => setBase({ name: `${S.trip.to.name} centre`, lat: S.trip.to.lat, lon: S.trip.to.lon }, false),
   'plan-add': el => {
     const p = findPlace(el.dataset.key); if (!p) return;
-    if (S.plan.items.some(i => i.key === p.key)) { toast('Already in your plan'); return; }
-    S.plan.items.push({ key: p.key, day: S.plan.active, place: { key: p.key, cat: p.cat, name: p.name, lat: p.lat, lon: p.lon, sub: p.sub, tags: { website: p.tags.website, phone: p.tags.phone }, dist: p.dist, dur: p.dur, approx: p.approx } });
+    if (!planAddPlace(p, S.plan.active, true)) { toast('Already in your plan'); return; }
     toast(`Added to Day ${S.plan.active}`);
     closePopup(); replan();
     if (S.tab === 'search') renderContent();
   },
-  'plan-remove': el => { S.plan.items = S.plan.items.filter(i => i.key !== el.dataset.key); replan(); },
+  'plan-remove': el => {
+    const it = S.plan.items.find(i => i.key === el.dataset.key); if (!it) return;
+    undoable(`Removed ${it.place.name}`, () => { S.plan.items = S.plan.items.filter(i => i !== it); replan(); });
+  },
   'plan-up': el => movePlan(el.dataset.key, -1),
   'plan-down': el => movePlan(el.dataset.key, 1),
-  'plan-day': el => { S.plan.active = +el.dataset.day; save(); renderContent(); toast(`New stops will go to Day ${S.plan.active}`); },
-  'plan-addday': () => { if (S.plan.days < 10) { S.plan.days++; S.plan.active = S.plan.days; replan(); } },
-  'plan-rmday': () => {
-    const last = S.plan.days; if (last < 2) return;
-    S.plan.items.forEach(i => { if (i.day === last) i.day = last - 1; });
-    S.plan.days--; S.plan.active = Math.min(S.plan.active, S.plan.days); delete S.routes[last]; replan();
+  'plan-move': el => {
+    const it = S.plan.items.find(i => i.key === el.dataset.key), d = +el.dataset.day; if (!it || !d) return;
+    undoable(`Moved ${it.place.name} to Day ${d}`, () => moveToDay(it.key, d));
   },
-  'plan-opt': el => { optimiseDay(+el.dataset.day); replan(); toast('Stops re-ordered by nearest-next'); },
-  'plan-copy': async () => { try { await navigator.clipboard.writeText(planText()); toast('Itinerary copied'); } catch { toast('Copy blocked by the browser'); } },
-  'plan-print': () => window.print(),
-  'plan-clear': () => { if (confirm('Remove all stops from every day?')) { S.plan.items = []; S.routes = {}; replan(); } },
+  'day-remove': el => { const d = +el.dataset.day; if (S.plan.days > 2) undoable(`Removed Day ${d}`, () => removeDay(d)); },
+  'plan-opt': async el => {
+    // the order is worked out first (road times), then applied in one undoable step
+    const d = +el.dataset.day, tok = S.token, sig = daySig(d);
+    el.disabled = true;
+    const keys = await bestOrder(d);
+    el.disabled = false;
+    if (tok !== S.token || daySig(d) !== sig) return;   // the day changed while the router answered
+    if (keys.join('|') === sig) { toast('Already in the best order'); return; }
+    undoable('Stops re-ordered for the shortest drive', () => { applyOrder(d, keys); replan(); });
+  },
+  // a stop's time there, 15 minutes at a time (on a quarter hour), kept with the plan
+  dwell: el => {
+    const it = S.plan.items.find(i => i.key === el.dataset.key); if (!it) return;
+    const cur = it.dwell || it.place.dwell || (typeof PLANNER !== 'undefined' ? PLANNER.visitMinutes(it.place) : 60), up = +el.dataset.v > 0;
+    it.dwell = Math.max(15, Math.min(600, up ? Math.floor(cur / 15) * 15 + 15 : Math.ceil(cur / 15) * 15 - 15));
+    save(); renderContent();
+    announce(`About ${fmtMin(it.dwell)} at ${it.place.name}`);
+  },
+  // the warning chip's "Move to another day": open that stop's Move to… menu
+  'open-move': el => {
+    const m = el.closest('.dp-card')?.querySelector('details.mv'); if (!m) return;
+    m.open = true; m.querySelector('.mv-list button')?.focus();
+  },
+  'plan-copy': () => copyText(planText(), 'Itinerary copied'),
+  'plan-print': () => printTrip(),
 };
 
-function optimiseDay(d) {
-  const items = S.plan.items.filter(i => i.day === d), ordered = [];
-  let cur = S.base; const left = items.slice();
+const daySig = d => S.plan.items.filter(i => i.day === d).map(i => i.key).join('|');
+/** Straight-line nearest next, from the base: the fallback order. */
+function nearestOrder(items) {
+  const ordered = [], left = items.slice();
+  let cur = S.base;
   while (left.length) {
     let bi = 0, bd = Infinity;
     left.forEach((it, i) => { const k = hav(cur, it.place); if (k < bd) { bd = k; bi = i; } });
     const [n] = left.splice(bi, 1); ordered.push(n); cur = n.place;
   }
+  return ordered;
+}
+/** The day's best visiting order as item keys: road times between every pair (OSRM table) and a round trip from the
+    base (js/planner.js), or nearest next on straight lines when either is missing. */
+async function bestOrder(d) {
+  const items = S.plan.items.filter(i => i.day === d);
+  if (items.length > 1 && items.length <= 24 && typeof PLANNER !== 'undefined' && typeof API.osrmMatrix === 'function') {
+    try {
+      const M = await API.osrmMatrix([S.base, ...items.map(i => i.place)].map(p => ({ lat: p.lat, lon: p.lon })));
+      if (M?.dur?.length === items.length + 1) {
+        const order = PLANNER.orderStops(M.dur, { loop: true });
+        if (order.length === items.length) return order.map(k => items[k - 1].key);
+      }
+    } catch { /* straight lines below */ }
+  }
+  return nearestOrder(items).map(i => i.key);
+}
+function applyOrder(d, keys) {
+  const items = S.plan.items.filter(i => i.day === d), by = new Map(items.map(i => [i.key, i])), ordered = keys.map(k => by.get(k)).filter(Boolean);
+  if (ordered.length !== items.length) return false;
   S.plan.items = S.plan.items.filter(i => i.day !== d).concat(ordered);
+  return true;
+}
+/** Re-order a day now (nearest next, so callers can replan straight away), then refine it with road times when the
+    router answers, unless the day has changed meanwhile. */
+function optimiseDay(d) {
+  applyOrder(d, nearestOrder(S.plan.items.filter(i => i.day === d)).map(i => i.key));
+  const tok = S.token, sig = daySig(d);
+  bestOrder(d).then(keys => {
+    if (tok !== S.token || daySig(d) !== sig || keys.join('|') === sig) return;
+    applyOrder(d, keys); replan();
+  }).catch(() => { /* the nearest-next order stands */ });
 }
 
 function movePlan(key, dir) {
@@ -1473,29 +2187,51 @@ document.addEventListener('submit', e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.matches('.toolbar input[type=search]')) e.preventDefault();
+  // cards that act as buttons (travel modes, stations) work from the keyboard like real buttons
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role="button"][data-act], [role="button"][data-cb]')) { e.preventDefault(); e.target.click(); }
 });
 
 /* ---------- trip form ---------- */
+/** Place suggestions as an ARIA combobox: arrow keys, Enter, Escape, click or tap. Only the newest answer is shown. */
 function setupAC(inputId, suggId) {
-  const input = $(inputId), ul = $(suggId); let timer;
+  const input = $(inputId), ul = $(suggId); let timer, seq = 0, cur = -1;
+  input.setAttribute('role', 'combobox'); input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-expanded', 'false'); input.setAttribute('aria-controls', ul.id);
+  ul.setAttribute('role', 'listbox'); ul.setAttribute('aria-label', 'Suggestions');
+  const close = () => { ul.classList.remove('open'); input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); cur = -1; };
+  const opts = () => [...ul.querySelectorAll('li[data-i]')];
+  const mark = i => {
+    const lis = opts(); if (!lis.length) return;
+    cur = (i + lis.length) % lis.length;
+    lis.forEach((li, k) => { li.setAttribute('aria-selected', String(k === cur)); li.classList.toggle('on', k === cur); });
+    input.setAttribute('aria-activedescendant', lis[cur].id);
+    lis[cur].scrollIntoView({ block: 'nearest' });
+  };
+  const pick = i => { const r = ul._r?.[i]; if (!r) return; input._place = r; input.value = r.label; close(); };
   input.addEventListener('input', () => {
     input._place = null; clearTimeout(timer);
-    const v = input.value.trim();
-    if (v.length < 3) { ul.classList.remove('open'); return; }
+    const v = input.value.trim(), my = ++seq;
+    if (v.length < 3) { close(); return; }
     timer = setTimeout(async () => {
       try {
-        const r = await API.geocode(v);
-        ul._r = r;
-        ul.innerHTML = r.map((x, i) => `<li data-i="${i}">${esc(x.label)}</li>`).join('') || '<li class="muted">No matches</li>';
-        ul.classList.add('open');
+        // typeahead asks Photon and the local gazetteer (Nominatim's policy forbids autocomplete); "Plan" still resolves with geocode
+        const r = typeof API.suggest === 'function' ? await API.suggest(v) : await API.geocode(v, { fast: true });
+        if (my !== seq) return;   // a newer keystroke is waiting for its own answer
+        ul._r = r; cur = -1;
+        ul.innerHTML = r.map((x, i) => `<li role="option" id="${ul.id}-o${i}" data-i="${i}" aria-selected="false">${esc(x.label)}</li>`).join('') || '<li class="muted" role="option" aria-disabled="true">No matches</li>';
+        ul.classList.add('open'); input.setAttribute('aria-expanded', 'true'); input.removeAttribute('aria-activedescendant');
       } catch { /* ignore */ }
     }, 450);
   });
-  ul.addEventListener('mousedown', e => {
-    const li = e.target.closest('li[data-i]'); if (!li) return;
-    input._place = ul._r[+li.dataset.i]; input.value = input._place.label; ul.classList.remove('open');
+  input.addEventListener('keydown', e => {
+    if (!ul.classList.contains('open')) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); mark(cur < 0 ? (e.key === 'ArrowDown' ? 0 : -1) : cur + (e.key === 'ArrowDown' ? 1 : -1)); }
+    else if (e.key === 'Enter' && cur >= 0) { e.preventDefault(); pick(cur); }
+    else if (e.key === 'Escape') { e.stopPropagation(); close(); }   // closes the list, not the trip popover
   });
-  input.addEventListener('blur', () => setTimeout(() => ul.classList.remove('open'), 160));
+  ul.addEventListener('mousedown', e => e.preventDefault());   // keep focus in the field
+  ul.addEventListener('click', e => { const li = e.target.closest('li[data-i]'); if (li) pick(+li.dataset.i); });
+  input.addEventListener('blur', () => setTimeout(close, 160));
 }
 
 async function resolvePlace(input) {
@@ -1505,30 +2241,59 @@ async function resolvePlace(input) {
 }
 
 async function startTrip() {
+  if (!datesOk()) return;
   const btn = $('#planBtn'); btn.disabled = true; btn.textContent = 'Finding…';
   try {
     const from = await resolvePlace($('#fromInput')), to = await resolvePlace($('#toInput'));
     if (!to) { toast('Could not find that destination'); return; }
     if (!from) { toast('Could not find the origin city'); return; }
+    await Promise.all([from, to].map(async p => { if (p.local) return; const c = await API.townCentre(p); if (c) Object.assign(p, c); }));
     $('#fromInput').value = from.label; $('#toInput').value = to.label;
-    S.trip = { from, to, ...formValues() };
-    activateTrip(false);
+    closeTripPop(true);
+    const v = formValues();
+    if (window.TPVMAssistant?.planTrip) await window.TPVMAssistant.planTrip({ from, to, ...v });   // one flow for every way of starting a trip
+    else beginTrip({ from, to, ...v });
   } catch (err) {
     toast('Lookup failed – check your connection and try again');
-  } finally { btn.disabled = false; btn.textContent = 'Plan trip'; }
+  } finally { btn.disabled = false; btn.textContent = 'Plan this trip'; }
+}
+let popReturn = null;
+function openTripPop() {
+  popReturn = document.activeElement;
+  closeShareMenu();
+  $('#tripPop').hidden = false; $('#tripPill').setAttribute('aria-expanded', 'true');
+  renderTripList(); showFormErr('');
+  setTimeout(() => $('#toInput').focus(), 30);
+}
+/** restore: put focus back where it was before the popover opened (Escape, a finished form). */
+function closeTripPop(restore) {
+  if ($('#tripPop').hidden) return;
+  $('#tripPop').hidden = true; $('#tripPill').setAttribute('aria-expanded', 'false');
+  if (restore) (popReturn && document.contains(popReturn) && popReturn !== document.body ? popReturn : $('#tripPill')).focus();
 }
 const formValues = () => ({
   start: $('#startDate').value, end: $('#endDate').value,
   travelers: Math.max(1, Math.min(20, +$('#travelers').value || 1)), tier: +$('#tier').value || 1,
 });
+const showFormErr = msg => { const el = $('#formErr'); if (el) { el.textContent = msg; el.hidden = !msg; } };
+/** Check-out must come after check-in: said in the form (and a toast), never silently replaced. */
+function datesOk() {
+  const { start, end } = formValues();
+  if (start && end && end <= start) { const m = 'Check-out must be after check-in.'; showFormErr(m); toast(m); return false; }
+  showFormErr('');
+  return true;
+}
 
-function syncForm() {
+function syncForm(e) {
   if (!S.trip) return;
+  // moving check-in keeps the trip's length; a check-out on or before check-in is refused and put back
+  if (e?.target?.id === 'startDate' && $('#startDate').value && S.trip.start) $('#endDate').value = addDaysIso($('#startDate').value, nights());
+  if (!datesOk()) { $('#endDate').value = S.trip.end; return; }
   Object.assign(S.trip, formValues());
   S.region = regionFor(S.trip);
-  const n = nights();
-  if (S.plan.days < n + 1 && !S.plan.items.length) S.plan.days = n + 1;
-  save(); renderContent(); renderListsIfVisible();
+  syncDays(true);
+  for (let d = 1; d <= S.plan.days; d++) ensureRoute(d);
+  drawPlan(); save(); renderContent(); renderListsIfVisible();
 }
 
 /* ============================== hooks for the assistant (js/assistant.js) ============================== */
@@ -1540,18 +2305,59 @@ function beginTrip({ from, to, start, end, travelers, tier }) {
   if (end) $('#endDate').value = end;
   if (travelers) $('#travelers').value = travelers;
   if (tier) $('#tier').value = String(tier);
+  const prev = S.trip;
+  if (prev) upsertTrip();   // the trip on screen keeps its slot in Your trips
   S.trip = { from, to, ...formValues() };
+  // re-planning the same journey (another style, a day more) keeps its slot; a new journey gets a new one
+  const same = (a, b) => hav(a, b) < 1.5;
+  if (!prev || !S.tripId || !same(prev.from, from) || !same(prev.to, to)) S.tripId = newId();
   activateTrip(false);
 }
-function planAddPlace(p, day) {
+/** user: the traveller added it by hand (Add to plan), so a later re-plan keeps it. */
+function planAddPlace(p, day, user) {
   if (S.plan.items.some(i => i.key === p.key)) return false;
-  S.plan.items.push({ key: p.key, day, place: { key: p.key, cat: p.cat, name: p.name, lat: p.lat, lon: p.lon, sub: p.sub, tags: { website: p.tags?.website, phone: p.tags?.phone }, dist: p.dist, dur: p.dur, approx: p.approx } });
+  const t = p.tags || {}, hours = t.opening_hours, fee = t.fee || t.charge;
+  const it = { key: p.key, day, place: { key: p.key, cat: p.cat, name: p.name, lat: p.lat, lon: p.lon, sub: p.sub, tags: { website: t.website, phone: t.phone, tourism: t.tourism, historic: t.historic, amenity: t.amenity, leisure: t.leisure, natural: t.natural }, dist: p.dist, dur: p.dur, approx: p.approx, blurb: p.blurb, url: p.url, img: p.img, imgPage: p.imgPage, imgCredit: p.imgCredit } };
+  // the day timeline reads these: time to spend there, opening hours and entry fee from the map data
+  if (typeof PLANNER !== 'undefined') it.dwell = PLANNER.visitMinutes(p);
+  if (hours) it.hours = String(hours);
+  if (fee) it.fee = String(fee);
+  if (user) it.user = true;
+  S.plan.items.push(it);
   return true;
 }
+/** A place that did not come from the map data (for example a Wikipedia article with coordinates). */
+function makePlace({ key, name, lat, lon, sub, blurb, notable, url }) {
+  const s = sub || 'attraction', p = { key, cat: 'see', name, lat, lon, tags: {}, sub: s, chips: [pretty(s)], notable: !!notable, blurb, url };
+  seedDist(p);
+  return p;
+}
+/** Booking-site searches for the trip's dates and party size. */
+function stayLinks() {
+  const T = S.trip, city = T.to.city || T.to.name;
+  return [
+    ['Booking.com', `https://www.booking.com/searchresults.html?ss=${q(city)}&checkin=${T.start}&checkout=${T.end}&group_adults=${T.travelers}&no_rooms=${Math.ceil(T.travelers / 2)}`],
+    ['Agoda', `https://www.agoda.com/search?textToSearch=${q(city)}&checkIn=${T.start}&checkOut=${T.end}&adults=${T.travelers}`],
+    ['Airbnb', `https://www.airbnb.com/s/${q(city)}/homes?checkin=${T.start}&checkout=${T.end}&adults=${T.travelers}`],
+    ['Google Hotels', `https://www.google.com/travel/search?q=${q('hotels in ' + city)}`],
+  ];
+}
+/** Pick a way of travelling: the map shows it and the cost follows it. */
+function selectMode(id) { S.mode = id; jSig = ''; if (S.tab !== 'plan') renderContent(); refreshMarkers(); save(); }
+function setStay(base, name, perBed, key) { S.stayPick = base ? { base, name, perBed: !!perBed, ...(key ? { key } : {}) } : null; }
+/* hovering a card in the Trip Book lights up its pin on the map */
+document.addEventListener('mouseover', e => { const n = e.target.closest?.('[data-hl]'); if (n) markers[n.dataset.hl]?.el.classList.add('hl'); });
+document.addEventListener('mouseout', e => { const n = e.target.closest?.('[data-hl]'); if (n) markers[n.dataset.hl]?.el.classList.remove('hl'); });
 window.TPVM = {
-  S, ico, esc, q, fmtKm, fmtMin, money, range, hav, nights, dayLabel, toast, DISCLAIMER,
-  beginTrip, planAddPlace, optimiseDay, setTab, replan, calcBudget, calcModes, searchRow, topicFor, runAlong, fitPts, focusPlace, planText, closePopup,
+  rerender: () => renderContent(), persist: () => save(),
+  priceOf, stayLinks, selectMode, setStay, setBase, loadCat, placeIcon, kindLabel, fitJourney, gmapsRoute, openTripPop,
+  S, ico, esc, fmtKm, fmtMin, money, range, hav, nights, dayLabel, toast, DISCLAIMER,
+  beginTrip, planAddPlace, makePlace, optimiseDay, setTab, replan, calcBudget, calcModes, searchRow, topicFor, runAlong, planText,
+  storyGo, storyPlay, ensureImages, stopNumbers, thumbHtml, normalizeSee: e => normalize('see', e), renderRail, renderStory,
   searchUI: term => { $('#gsearch').value = term; onGSearch(term, true); },
+  // seams for later work (timeline, warnings, holidays …)
+  scheduleRender: renderContent, renderNow, activeMode, recommendMode, undoable, undoSnapshot, announce, httpUrl, tierName, tripTitle, addDaysIso,
+  savedTrips: () => tripCards(false), exportDoc,
 };
 
 /* ============================== init ============================== */
@@ -1564,25 +2370,134 @@ function init() {
   setupAC('#fromInput', '#fromSugg'); setupAC('#toInput', '#toSugg');
   $('#tripForm').addEventListener('submit', ev => { ev.preventDefault(); startTrip(); });
   ['#startDate', '#endDate', '#travelers', '#tier'].forEach(id => $(id).addEventListener('change', syncForm));
+  const endMin = () => { const s = $('#startDate').value; if (s) $('#endDate').min = addDaysIso(s, 1); };
+  $('#startDate').addEventListener('change', endMin); endMin();
   $('#gsearch').addEventListener('input', ev => onGSearch(ev.target.value));
   $('#gsearch').addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); onGSearch(ev.target.value, true); } });
   $('#gclear').addEventListener('click', () => { $('#gsearch').value = ''; onGSearch(''); $('#gsearch').focus(); });
+  $('#toast').addEventListener('click', e => { if (!e.target.closest('.toast-act') || !toastAct) return; const f = toastAct; toastAct = null; $('#toast').classList.remove('show', 'act'); f(); });
 
+  // tabs: arrow keys move between them (and open them), Home and End jump to the ends
+  $('#tabs').addEventListener('keydown', e => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const tabs = [...$('#tabs').querySelectorAll('.tab')], i = tabs.indexOf(document.activeElement); if (i < 0) return;
+    e.preventDefault();
+    const j = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    setTab(resolveTab(tabs[j].dataset.tab));
+    $('#tabs .tab.on')?.focus();
+  });
+
+  migrateSaved();
+  const link = location.hash.startsWith('#t=') ? location.hash : '';
+  let ownLink = '';
+  try { ownLink = localStorage.getItem(LINK_KEY) || ''; } catch { /* ignore */ }
+  if (link && link !== ownLink && typeof TPVMShare !== 'undefined') {
+    // someone else's link wins over what this browser had open: read it strictly, then open it as a new saved trip
+    renderContent();
+    TPVMShare.decode(link.slice(3)).then(o => TPVMShare.unpack(o)).catch(() => null).then(d => {
+      if (d) { const moved = openTrip(d, savedIdFor(d)); toast(moved ? 'Opened a shared trip. Its dates had passed, so they were moved ahead' : 'Opened a shared trip'); }
+      else { toast('That trip link could not be read'); restoreSaved(); }
+    });
+  } else restoreSaved();
+  renderPill();
+
+  $('#tripPill').addEventListener('click', () => ($('#tripPop').hidden ? openTripPop() : closeTripPop(true)));
+  document.addEventListener('mousedown', e => {
+    if (!$('#tripPop').hidden && !e.target.closest('#tripPop, #tripPill, .sugg, #toast')) closeTripPop();
+    if (!$('#shareMenu').hidden && !e.target.closest('#shareMenu, #btnShare')) closeShareMenu();
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeTripPop(true); closeShareMenu(true); } });
+  // the trip popover keeps Tab inside itself while open
+  $('#tripPop').addEventListener('keydown', e => {
+    if (e.key !== 'Tab') return;
+    const f = [...$('#tripPop').querySelectorAll('input, select, button, a[href], [tabindex]:not([tabindex="-1"])')].filter(x => !x.disabled && x.offsetParent !== null);
+    if (!f.length) return;
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+  $('#btnNew').addEventListener('click', newTrip);
+  $('#btnShare').addEventListener('click', () => ($('#shareMenu').hidden ? openShareMenu() : closeShareMenu(true)));
+  $('#shareMenu').addEventListener('click', e => { const b = e.target.closest('[data-share]'); if (b) shareAction(b.dataset.share); });
+  $('#shareMenu').addEventListener('keydown', e => {
+    const items = [...$('#shareMenu').querySelectorAll('button:not([hidden])')], i = items.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus(); }
+    else if (e.key === 'Home' || e.key === 'End') { e.preventDefault(); items[e.key === 'Home' ? 0 : items.length - 1]?.focus(); }
+    else if (e.key === 'Tab') closeShareMenu();
+  });
+  addEventListener('beforeprint', buildPrint);
+
+  // offline: a small chip says so; the service worker (https or localhost only) serves the saved shell and data pack
+  const net = () => { $('#offlineChip').hidden = navigator.onLine !== false; };
+  addEventListener('online', net); addEventListener('offline', net); net();
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))) {
+    addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { /* runs without the offline shell */ }));
+  }
+}
+
+/** Fill the trip form from the trip on screen. */
+function fillForm() {
+  const T = S.trip;
+  $('#fromInput').value = T.from.label; $('#toInput').value = T.to.label;
+  $('#fromInput')._place = T.from; $('#toInput')._place = T.to;
+  if (T.start) $('#startDate').value = T.start;
+  if (T.end) $('#endDate').value = T.end;
+  $('#travelers').value = T.travelers; $('#tier').value = String(T.tier);
+}
+/** A trip whose dates have passed moves to two weeks from today, keeping its length. True when it moved. */
+function freshenDates() {
+  const T = S.trip, today = iso(new Date());
+  if (T.start && T.start >= today) return false;
+  const n = nights();
+  T.start = addDaysIso(today, 14); T.end = addDaysIso(T.start, n);
+  return true;
+}
+/** Re-open the trip this browser had on screen (tpvm.v1). */
+function restoreSaved() {
   let saved = null;
-  try { saved = JSON.parse(localStorage.getItem('tpvm.v1') || localStorage.getItem('wayfarer.v1') || 'null'); } catch { /* ignore */ }
-  if (saved?.trip?.to && saved.trip.from) {
-    S.trip = saved.trip; S.plan = saved.plan || S.plan; S.base = saved.base; S.tab = saved.tab && saved.tab !== 'search' ? saved.tab : 'overview';
-    if (!S.trip.start || S.trip.start < iso(new Date())) {   // an old saved trip: move it to the near future, keeping its length
-      const n = nights(), d = new Date(); d.setDate(d.getDate() + 14);
-      S.trip.start = iso(d); d.setDate(d.getDate() + n); S.trip.end = iso(d);
-    }
-    $('#fromInput').value = S.trip.from.label; $('#toInput').value = S.trip.to.label;
-    $('#fromInput')._place = S.trip.from; $('#toInput')._place = S.trip.to;
-    if (S.trip.start) $('#startDate').value = S.trip.start;
-    if (S.trip.end) $('#endDate').value = S.trip.end;
-    $('#travelers').value = S.trip.travelers; $('#tier').value = S.trip.tier;
-    activateTrip(true);
-  } else renderContent();
+  try { saved = JSON.parse(localStorage.getItem(CUR_KEY) || localStorage.getItem('wayfarer.v1') || 'null'); } catch { /* ignore */ }
+  if (!(saved?.trip?.to && saved.trip.from)) { renderContent(); return; }
+  S.trip = saved.trip; S.plan = saved.plan || S.plan; S.base = saved.base; S.bookCtx = saved.ctx || null; S.stayPick = saved.stay || null;
+  S.tab = saved.tab && saved.tab !== 'search' && saved.tab !== 'overview' ? saved.tab : 'plan';
+  S.tripId = typeof saved.id === 'string' ? saved.id : newId();
+  const moved = freshenDates();
+  fillForm();
+  S.story.step = typeof saved.page === 'string' ? saved.page : 'all';
+  activateTrip(true);
+  if (saved.mode) { S.mode = saved.mode; save(); }   // activateTrip clears it
+  if (moved) toast(`This trip's dates had passed, so it now starts ${dayLabel(1)} (same length)`);
+}
+/** A link to a trip that is already in Your trips (same journey, dates and stops) reuses its slot instead of adding a copy. */
+function savedIdFor(d) {
+  const fp = x => [x.trip.from.lat.toFixed(3), x.trip.from.lon.toFixed(3), x.trip.to.lat.toFixed(3), x.trip.to.lon.toFixed(3), x.trip.start, x.plan.items.map(i => i.day + ':' + i.key).join(',')].join('|');
+  const want = fp(d);
+  for (const e of readTrips()) { const u = TPVMShare.unpack(e.data); if (u && fp(u) === want) return e.id; }
+  return null;
+}
+/** One-time move from the single saved trip (tpvm.v1) to the saved-trips list. */
+function migrateSaved() {
+  try {
+    if (localStorage.getItem(TRIPS_KEY) || typeof TPVMShare === 'undefined') return;
+    const v = JSON.parse(localStorage.getItem(CUR_KEY) || 'null');
+    if (!v?.trip?.from || !v.trip.to || !v.plan) { store(TRIPS_KEY, '[]'); return; }
+    const id = typeof v.id === 'string' ? v.id : newId();
+    if (!v.id) { v.id = id; store(CUR_KEY, JSON.stringify(v)); }
+    const data = TPVMShare.pack({ trip: v.trip, plan: v.plan, base: v.base, mode: v.mode, stayPick: v.stay, ctx: v.ctx }, true);
+    store(TRIPS_KEY, JSON.stringify([{ id, title: tripTitle(v.trip), start: v.trip.start, end: v.trip.end, days: v.plan.days, stops: (v.plan.items || []).length, savedAt: Date.now(), data }]));
+  } catch { /* nothing to migrate */ }
+}
+/** "New trip": the trip on screen stays in Your trips; the start page opens. */
+function newTrip() {
+  if (S.trip) upsertTrip();
+  S.token++;   // loads still running for the old trip stop writing
+  S.trip = null; S.tripId = null; S.plan = { days: 3, items: [], active: 1 }; S.routes = {}; S.mode = null; S.stayPick = null; S.bookCtx = null;
+  S.places = {}; S.loading = {}; S.reach = null; S.guide = null; S.weather = null; S.base = null;
+  stopStoryPlay(); closeShareMenu(); closeTripPop();
+  try { localStorage.removeItem(CUR_KEY); } catch { /* ignore */ }
+  syncNow();   // clears the #t= link
+  setTab('plan', true); renderTabs(); refreshMarkers(); renderContent();
+  window.TPVMAssistant?.onTripChanged?.();
+  toast('Your trip is kept under Your trips');
 }
 init();
 })();
